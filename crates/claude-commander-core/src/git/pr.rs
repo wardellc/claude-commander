@@ -16,8 +16,9 @@ use tracing::debug;
 pub use claude_commander_protocol::pr::{PrState, ReviewDecision};
 
 /// PR metadata returned by `gh pr list` for the session list view.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PrInfo {
+    pub created_at: Option<DateTime<Utc>>,
     pub title: Option<String>,
     pub approval_summary: Option<Box<claude_commander_protocol::approval::ApprovalSummary>>,
     pub head_sha: Option<String>,
@@ -401,6 +402,7 @@ fn parse_pr_entry(v: &serde_json::Value) -> Option<PrInfo> {
     let base_ref_name = v["baseRefName"].as_str().map(str::to_string);
 
     Some(PrInfo {
+        created_at: None,
         title: v["title"].as_str().map(str::to_owned),
         approval_summary: None,
         head_sha: v["headRefOid"].as_str().map(str::to_owned),

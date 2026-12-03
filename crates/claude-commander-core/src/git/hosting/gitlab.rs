@@ -1,5 +1,8 @@
 //! GitLab repository discovery through `glab`.
 
+mod linked;
+pub(crate) use linked::{LinkedMergeRequest, MergeRequestUrl};
+
 use chrono::{DateTime, Utc};
 use claude_commander_protocol::hosting::{HostedRepository, RepositoryVisibility};
 use serde::Deserialize;
@@ -278,6 +281,7 @@ fn parse_merge_request(value: &serde_json::Value) -> Option<PrInfo> {
     reviewers.sort();
     reviewers.dedup();
     Some(PrInfo {
+        created_at: timestamp(&value["created_at"]),
         title: value["title"].as_str().map(str::to_owned),
         approval_summary: None,
         head_sha: value["sha"].as_str().map(str::to_owned),

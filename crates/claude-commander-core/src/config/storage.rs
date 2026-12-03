@@ -132,6 +132,9 @@ impl AppState {
         let mut visible = self.clone();
         for session in visible.sessions.values_mut() {
             session.pr_checked_at = None;
+            for request in session.linked_merge_requests.values_mut() {
+                request.checked_at = None;
+            }
         }
         serde_json::to_value(&visible)
     }
@@ -240,6 +243,11 @@ impl AppState {
         for session in self.sessions.values_mut() {
             if let Some(summary) = &mut session.approval_summary {
                 summary.stale = true;
+            }
+            for request in session.linked_merge_requests.values_mut() {
+                if let Some(summary) = &mut request.info.approval_summary {
+                    summary.stale = true;
+                }
             }
         }
     }

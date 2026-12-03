@@ -15,6 +15,14 @@ use serde::{Deserialize, Serialize};
 // and the `WorktreeSession`/`Project` model below keep working unchanged.
 pub use claude_commander_protocol::session::{AgentState, ProjectId, SessionId, SessionStatus};
 
+pub(crate) fn review_order(
+    state: Option<crate::git::PrState>,
+    created_at: Option<DateTime<Utc>>,
+    url: &str,
+) -> (bool, Option<DateTime<Utc>>, &str) {
+    (state == Some(crate::git::PrState::Open), created_at, url)
+}
+
 /// Project represents a git repository (parent session)
 ///
 /// A project is the top-level container that holds:
@@ -155,6 +163,11 @@ pub struct WorktreeSession {
     /// Last successfully polled PR/MR title, used for Jira ticket lookup.
     #[serde(default)]
     pub pr_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pr_created_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) linked_merge_requests:
+        std::collections::BTreeMap<String, crate::git::hosting::gitlab::LinkedMergeRequest>,
     /// Whether the review has been merged (kept for backward compat — derived from pr_state).
     #[serde(default)]
     pub pr_merged: bool,
@@ -276,6 +289,8 @@ impl WorktreeSession {
             pr_number: None,
             pr_url: None,
             pr_title: None,
+            pr_created_at: None,
+            linked_merge_requests: Default::default(),
             pr_merged: false,
             pr_state: None,
             pr_draft: false,
@@ -330,6 +345,8 @@ impl WorktreeSession {
             pr_number: None,
             pr_url: None,
             pr_title: None,
+            pr_created_at: None,
+            linked_merge_requests: Default::default(),
             pr_merged: false,
             pr_state: None,
             pr_draft: false,
@@ -407,6 +424,7 @@ impl WorktreeSession {
         self.pr_number = None;
         self.pr_url = None;
         self.pr_title = None;
+        self.pr_created_at = None;
         self.pr_state = None;
         self.pr_draft = false;
         self.pr_labels.clear();
@@ -415,6 +433,32 @@ impl WorktreeSession {
         self.approval_summary = None;
         self.pr_reviewers.clear();
         self.pr_base_branch = None;
+    }
+
+    pub(crate) fn primary_linked_merge_request(&self) -> Option<&crate::git::PrInfo> {
+        self.linked_merge_requests
+            .values()
+            .map(|request| &request.info)
+            .filter(|request| Some(request.url.as_str()) != self.pr_url.as_deref())
+            .max_by_key(|request| {
+                review_order(Some(request.state), request.created_at, &request.url)
+            })
+            .filter(|request| {
+                self.pr_url.as_deref().is_none_or(|url| {
+                    review_order(Some(request.state), request.created_at, &request.url)
+                        > review_order(self.pr_state, self.pr_created_at, url)
+                })
+            })
+    }
+
+    pub(crate) fn primary_open_review(&self) -> Option<&str> {
+        use crate::git::PrState;
+        if let Some(request) = self.primary_linked_merge_request() {
+            return (request.state == PrState::Open).then_some(request.url.as_str());
+        }
+        self.pr_url
+            .as_deref()
+            .filter(|_| self.pr_state == Some(PrState::Open))
     }
 
     /// Whether a PR check that started at `checked_at` may write this session's

@@ -33,10 +33,21 @@ pub(super) async fn gitlab_approvals(
     number: u32,
     head_sha: Option<&str>,
 ) -> Option<ApprovalSummary> {
+    gitlab_approvals_from(
+        |suffix| gitlab_approval_command(repo_path, number, suffix),
+        head_sha,
+    )
+    .await
+}
+
+pub(super) async fn gitlab_approvals_from(
+    command: impl Fn(&str) -> Command,
+    head_sha: Option<&str>,
+) -> Option<ApprovalSummary> {
     gitlab_from_commands(
-        gitlab_approval_command(repo_path, number, "/approvals"),
-        gitlab_approval_command(repo_path, number, "/approval_state"),
-        gitlab_approval_command(repo_path, number, ""),
+        command("/approvals"),
+        command("/approval_state"),
+        command(""),
         head_sha?,
     )
     .await

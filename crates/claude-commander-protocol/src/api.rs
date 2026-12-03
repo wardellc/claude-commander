@@ -23,6 +23,17 @@ use crate::pr::{PrState, ReviewDecision};
 use crate::session::{AgentState, ProjectId, SessionId, SessionStatus};
 use crate::workspace::{StartupWorkspace, WorkspaceDef};
 
+/// A merge request shown in a session, ordered with the active request first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMergeRequest {
+    pub pr_url: String,
+    pub pr_number: u32,
+    pub pr_title: Option<String>,
+    pub pr_state: PrState,
+    pub pr_draft: bool,
+    pub approval_summary: Option<crate::approval::ApprovalSummary>,
+}
+
 /// A session as returned by the list/find/detail endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

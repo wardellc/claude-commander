@@ -85,6 +85,10 @@ pub enum Commands {
         /// Session name or ID prefix; omit to refresh all sessions
         session: Option<String>,
     },
+    /// Link a GitLab merge request to a session, including across projects.
+    LinkMr(MergeRequestArgs),
+    /// Remove a manually linked GitLab merge request from a session.
+    UnlinkMr(MergeRequestArgs),
     /// Show detailed status of a session
     Status {
         /// Session name or ID prefix
@@ -234,6 +238,15 @@ pub enum Commands {
         #[arg(long, conflicts_with = "start")]
         stop: bool,
     },
+}
+
+#[derive(Args)]
+pub struct MergeRequestArgs {
+    /// Full GitLab merge request URL.
+    pub url: String,
+    /// Exact session title or full ID. Defaults to the current session worktree.
+    #[arg(long)]
+    pub session: Option<String>,
 }
 
 /// `review` subcommands. Every one takes the session by exact title or full ID

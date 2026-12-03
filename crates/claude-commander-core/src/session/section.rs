@@ -144,6 +144,14 @@ pub enum SectionAssignment {
 /// 4. If nothing matches in that range, stay where we were. If `current_section`
 ///    doesn't exist in the config, fall to [`SectionAssignment::InProgress`].
 pub fn assign_section(session: &WorktreeSession, sections: &[SectionConfig]) -> SectionAssignment {
+    assign_section_from(session, sections, false)
+}
+
+fn assign_section_from(
+    session: &WorktreeSession,
+    sections: &[SectionConfig],
+    restart: bool,
+) -> SectionAssignment {
     if let Some(name) = &session.section_override {
         if name == IN_PROGRESS {
             return SectionAssignment::InProgress;
@@ -156,17 +164,19 @@ pub fn assign_section(session: &WorktreeSession, sections: &[SectionConfig]) -> 
     let start = session
         .current_section
         .as_deref()
+        .filter(|_| !restart)
         .and_then(|n| sections.iter().position(|s| s.name == n))
         .filter(|&i| has_predicates(&sections[i]))
         .unwrap_or(0);
 
+    let review = session.primary_linked_merge_request();
     for section in &sections[start..] {
-        if has_predicates(section) && section_matches(session, section) {
+        if has_predicates(section) && section_matches(session, review, section) {
             return SectionAssignment::Matched(section.name.clone());
         }
     }
 
-    match &session.current_section {
+    match session.current_section.as_ref().filter(|_| !restart) {
         Some(name) if sections.iter().any(|s| &s.name == name) => {
             SectionAssignment::Matched(name.clone())
         }
@@ -301,7 +311,16 @@ pub fn apply_assignment(
     sections: &[SectionConfig],
     now: DateTime<Utc>,
 ) -> bool {
-    let new_name: Option<String> = match assign_section(session, sections) {
+    apply_review_assignment(session, sections, now, false)
+}
+
+pub(crate) fn apply_review_assignment(
+    session: &mut WorktreeSession,
+    sections: &[SectionConfig],
+    now: DateTime<Utc>,
+    restart: bool,
+) -> bool {
+    let new_name: Option<String> = match assign_section_from(session, sections, restart) {
         SectionAssignment::Matched(name) => Some(name),
         SectionAssignment::InProgress => None,
     };
@@ -311,6 +330,20 @@ pub fn apply_assignment(
     session.current_section = new_name;
     session.entered_section_at = now;
     true
+}
+
+pub(crate) fn is_in_settled_review_section(
+    session: &WorktreeSession,
+    sections: &[SectionConfig],
+) -> bool {
+    sections
+        .iter()
+        .find(|section| Some(section.name.as_str()) == session.current_section.as_deref())
+        .and_then(|section| section.pr_state.as_ref())
+        .is_some_and(|states| {
+            !states.matches(Some(PrState::Open))
+                && (states.matches(Some(PrState::Merged)) || states.matches(Some(PrState::Closed)))
+        })
 }
 
 /// User-initiated "Auto" / clear-override action from the section picker.
@@ -424,43 +457,65 @@ pub fn rename_section(session: &mut WorktreeSession, old: &str, new: &str) -> bo
     touched
 }
 
-fn section_matches(session: &WorktreeSession, section: &SectionConfig) -> bool {
+fn section_matches(
+    session: &WorktreeSession,
+    linked: Option<&crate::git::PrInfo>,
+    section: &SectionConfig,
+) -> bool {
+    let (approval_summary, state, draft, labels, has_review, decision, reviewers) = match linked {
+        Some(review) => (
+            review.approval_summary.as_deref(),
+            Some(review.state),
+            review.is_draft,
+            review.labels.as_slice(),
+            true,
+            review.review_decision,
+            review.reviewers.as_slice(),
+        ),
+        None => (
+            session.approval_summary.as_ref(),
+            session.pr_state,
+            session.pr_draft,
+            session.pr_labels.as_slice(),
+            session.pr_number.is_some(),
+            session.review_decision,
+            session.pr_reviewers.as_slice(),
+        ),
+    };
     if let Some(predicate) = &section.approval_status {
-        let status = session
-            .approval_summary
-            .as_ref()
-            .map_or(ApprovalStatus::Unknown, |summary| summary.current_status());
+        let status =
+            approval_summary.map_or(ApprovalStatus::Unknown, |summary| summary.current_status());
         if !predicate.matches(Some(status)) {
             return false;
         }
     }
     if let Some(state_pred) = &section.pr_state
-        && !state_pred.matches(session.pr_state)
+        && !state_pred.matches(state)
     {
         return false;
     }
     if let Some(required) = section.is_draft
-        && session.pr_draft != required
+        && draft != required
     {
         return false;
     }
     if let Some(label_pred) = &section.has_label
-        && !label_pred.matches(&session.pr_labels)
+        && !label_pred.matches(labels)
     {
         return false;
     }
     if let Some(required) = section.has_pr
-        && session.pr_number.is_some() != required
+        && has_review != required
     {
         return false;
     }
     if let Some(decision_pred) = &section.review_decision
-        && !decision_pred.matches(session.review_decision)
+        && !decision_pred.matches(decision)
     {
         return false;
     }
     if let Some(reviewer_pred) = &section.has_reviewer
-        && !reviewer_pred.matches(&session.pr_reviewers)
+        && !reviewer_pred.matches(reviewers)
     {
         return false;
     }
