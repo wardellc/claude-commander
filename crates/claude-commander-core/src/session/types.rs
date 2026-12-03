@@ -447,7 +447,14 @@ impl WorktreeSession {
             .filter(|request| {
                 branch.is_none_or(|url| {
                     review_order(Some(request.state), request.created_at, &request.url)
-                        > review_order(self.pr_state, self.pr_created_at, url)
+                        > review_order(
+                            Some(crate::git::effective_pr_state(
+                                self.pr_state,
+                                self.pr_merged,
+                            )),
+                            self.pr_created_at,
+                            url,
+                        )
                 })
             })
     }
@@ -483,8 +490,9 @@ impl WorktreeSession {
         if let Some(request) = self.primary_linked_merge_request() {
             return (request.state == PrState::Open).then_some(request.url.as_str());
         }
-        self.branch_review_for_display()
-            .filter(|_| self.pr_state == Some(PrState::Open))
+        self.branch_review_for_display().filter(|_| {
+            crate::git::effective_pr_state(self.pr_state, self.pr_merged) == PrState::Open
+        })
     }
 
     /// Whether a PR check that started at `checked_at` may write this session's
@@ -1770,7 +1778,6 @@ mod session_info_stack_node_tests {
             stack_parent_session_id: None,
             pr_base_branch: None,
             pr_merged: false,
-            has_open_linked_merge_requests: false,
             current_section: None,
             section_override: None,
             entered_section_at: None,

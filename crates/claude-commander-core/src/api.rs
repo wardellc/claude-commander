@@ -1774,9 +1774,17 @@ impl CommanderService {
     }
 
     pub async fn delete_session(&self, id: &SessionId) -> Result<()> {
+        self.delete_session_checked(id, false).await
+    }
+
+    pub async fn delete_merged_session(&self, id: &SessionId) -> Result<()> {
+        self.delete_session_checked(id, true).await
+    }
+
+    async fn delete_session_checked(&self, id: &SessionId, only_merged: bool) -> Result<()> {
         self.telemetry.feature("session.delete");
         let _guard = self.review_provider_lock.lock().await;
-        let plan = self.manager.prepare_delete_session(id).await?;
+        let plan = self.manager.prepare_delete_session(id, only_merged).await?;
         drop(_guard);
         self.manager.finish_delete_session(plan).await;
         // Best-effort: the session is already gone, so a leftover marks file
@@ -4150,8 +4158,7 @@ pub(crate) fn session_info_from_session(
         unread: session.unread,
         stack_parent_session_id: session.stack_parent_session_id,
         pr_base_branch: session.pr_base_branch.clone(),
-        pr_merged: session.pr_merged,
-        has_open_linked_merge_requests: session.open_linked_merge_requests(),
+        pr_merged: session.pr_is_merged() && !session.open_linked_merge_requests(),
         current_section: session.current_section.clone(),
         section_override: session.section_override.clone(),
         entered_section_at: Some(session.entered_section_at),
@@ -6557,6 +6564,16 @@ mod tests {
             .unwrap();
         assert_eq!(svc.session_merge_requests(sid).await.unwrap().len(), 2);
         assert_eq!(svc.store.read().await.sessions[&sid].current_section, None);
+        let mut merged_branch = branch.clone();
+        merged_branch.state = PrState::Merged;
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(merged_branch))])
+            .await
+            .unwrap();
+        assert!(svc.delete_merged_session(&sid).await.is_err());
+        assert!(svc.store.read().await.get_session(&sid).is_some());
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(branch.clone()))])
+            .await
+            .unwrap();
         let (provider, epoch) = svc.review_provider_snapshot().await;
         svc.apply_review_results(
             provider,

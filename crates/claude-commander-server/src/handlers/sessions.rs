@@ -180,6 +180,14 @@ pub async fn delete(
     run_local(move || async move { state.service.delete_session(&id).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+pub async fn delete_merged(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let id = parse_session_id(&id)?;
+    run_local(move || async move { state.service.delete_merged_session(&id).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
 #[derive(Debug, Deserialize)]
 pub struct PreviewQuery {

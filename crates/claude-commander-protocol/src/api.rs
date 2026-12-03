@@ -77,13 +77,9 @@ pub struct SessionInfo {
     /// Branch the PR targets, per GitHub — source of truth for stack grouping.
     #[serde(default)]
     pub pr_base_branch: Option<String>,
-    /// Legacy merged flag; prefer `pr_state == Merged`. Kept for tree builders
-    /// that read it directly.
+    /// Whether the branch review is merged and no explicitly linked request remains open.
     #[serde(default)]
     pub pr_merged: bool,
-    /// Open manual associations prevent this session from being removed by merged-review cleanup.
-    #[serde(default)]
-    pub has_open_linked_merge_requests: bool,
     /// Cached section name the session currently sits in (`None` = catch-all).
     #[serde(default)]
     pub current_section: Option<String>,
@@ -109,12 +105,6 @@ pub struct SessionInfo {
     /// tmux session name backing this session.
     #[serde(default)]
     pub tmux_session_name: String,
-}
-
-impl SessionInfo {
-    pub fn can_cleanup_as_merged(&self) -> bool {
-        !self.has_open_linked_merge_requests && (self.pr_merged || self.pr_state == PrState::Merged)
-    }
 }
 
 /// A session plus its live detail: agent sub-state, diff summary, and a pane

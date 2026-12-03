@@ -33,14 +33,9 @@ stack_parent_session_id: SessionId | null,
  */
 pr_base_branch: string | null, 
 /**
- * Legacy merged flag; prefer `pr_state == Merged`. Kept for tree builders
- * that read it directly.
+ * Whether the branch review is merged and no explicitly linked request remains open.
  */
 pr_merged: boolean, 
-/**
- * Open manual associations prevent this session from being removed by merged-review cleanup.
- */
-has_open_linked_merge_requests: boolean, 
 /**
  * Cached section name the session currently sits in (`None` = catch-all).
  */

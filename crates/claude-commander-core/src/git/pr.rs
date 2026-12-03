@@ -402,7 +402,10 @@ fn parse_pr_entry(v: &serde_json::Value) -> Option<PrInfo> {
     let base_ref_name = v["baseRefName"].as_str().map(str::to_string);
 
     Some(PrInfo {
-        created_at: None,
+        created_at: v["createdAt"]
+            .as_str()
+            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+            .map(|value| value.with_timezone(&Utc)),
         title: v["title"].as_str().map(str::to_owned),
         approval_summary: None,
         head_sha: v["headRefOid"].as_str().map(str::to_owned),

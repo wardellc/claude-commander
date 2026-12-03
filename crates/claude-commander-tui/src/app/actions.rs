@@ -33,7 +33,7 @@ pub(super) async fn delete_sessions_in_sequence(
     tx: tokio::sync::mpsc::Sender<AppEvent>,
 ) {
     for (backend, sid) in deletes {
-        if let Err(e) = backend.delete_session(sid).await {
+        if let Err(e) = backend.delete_merged_session(sid).await {
             let _ = tx
                 .send(AppEvent::StateUpdate(StateUpdate::Error {
                     message: format!("Failed to delete session: {e}"),
@@ -1893,7 +1893,7 @@ impl App {
             .backends
             .iter()
             .flat_map(|h| h.view.snapshot.sessions.iter())
-            .filter(|s| s.can_cleanup_as_merged())
+            .filter(|s| s.pr_merged)
             .map(|s| (s.session_id, s.branch.clone()))
             .collect();
 
@@ -3230,7 +3230,7 @@ impl App {
                     self.backends
                         .iter()
                         .flat_map(|handle| &handle.view.snapshot.sessions)
-                        .any(|session| session.session_id == *id && session.can_cleanup_as_merged())
+                        .any(|session| session.session_id == *id && session.pr_merged)
                 });
                 if session_ids.is_empty() {
                     return;

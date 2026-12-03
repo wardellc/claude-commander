@@ -304,6 +304,10 @@ impl CommanderBackend for LocalBackend {
         let svc = self.service.clone();
         Ok(run_local(move || async move { svc.delete_session(&id).await }).await?)
     }
+    async fn delete_merged_session(&self, id: SessionId) -> BResult<()> {
+        let svc = self.service.clone();
+        Ok(run_local(move || async move { svc.delete_merged_session(&id).await }).await?)
+    }
 
     async fn edit_session(
         &self,

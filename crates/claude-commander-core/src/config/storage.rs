@@ -131,7 +131,11 @@ impl AppState {
     pub(crate) fn client_visible(&self) -> serde_json::Result<serde_json::Value> {
         let mut visible = self.clone();
         for session in visible.sessions.values_mut() {
-            session.pr_checked_at = None;
+            // Only the choice of observation matters to clients when the same request
+            // was found by both lookups.
+            session.pr_checked_at = (session.pr_url.is_some()
+                && session.branch_review_for_display().is_none())
+            .then_some(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
             for request in session.linked_merge_requests.values_mut() {
                 request.checked_at = None;
             }

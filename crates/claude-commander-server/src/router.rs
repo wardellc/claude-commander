@@ -130,6 +130,7 @@ pub fn build_router(state: AppState) -> Router {
             "/sessions/{id}",
             delete(sessions::delete).patch(sessions::patch),
         )
+        .route("/sessions/{id}/merged", delete(sessions::delete_merged))
         .route("/sessions/{id}/preview", get(sessions::preview))
         .route("/sessions/{id}/branch-diff", get(sessions::branch_diff))
         .route("/sessions/{id}/read", post(sessions::read))

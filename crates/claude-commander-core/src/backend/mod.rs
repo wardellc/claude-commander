@@ -630,6 +630,7 @@ pub trait CommanderBackend: Send + Sync {
     /// Automatically recover an exited agent, retaining its live and pending programs.
     async fn recover_session_fresh(&self, id: SessionId) -> BResult<()>;
     async fn delete_session(&self, id: SessionId) -> BResult<()>;
+    async fn delete_merged_session(&self, id: SessionId) -> BResult<()>;
     async fn edit_session(
         &self,
         id: SessionId,

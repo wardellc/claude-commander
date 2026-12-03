@@ -265,6 +265,12 @@ impl CommanderBackend for RemoteBackend {
             .await
             .map_err(into_backend_error)
     }
+    async fn delete_merged_session(&self, id: SessionId) -> BResult<()> {
+        self.client
+            .delete_merged_session(id)
+            .await
+            .map_err(into_backend_error)
+    }
 
     async fn edit_session(
         &self,

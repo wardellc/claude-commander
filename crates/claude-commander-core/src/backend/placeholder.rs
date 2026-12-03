@@ -153,6 +153,9 @@ impl CommanderBackend for PlaceholderBackend {
     async fn delete_session(&self, _id: SessionId) -> BResult<()> {
         self.unavailable()
     }
+    async fn delete_merged_session(&self, _id: SessionId) -> BResult<()> {
+        self.unavailable()
+    }
 
     async fn edit_session(
         &self,
