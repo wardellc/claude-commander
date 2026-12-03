@@ -103,7 +103,11 @@ impl MergeRequestUrl {
         let mut command = crate::git::spawn::detached("glab");
         command
             .args(["api", &path, "--method", "GET", "--hostname", &self.host])
-            .env("GLAB_NO_PROMPT", "1");
+            .env("GLAB_NO_PROMPT", "1")
+            .env_remove("GITLAB_TOKEN")
+            .env_remove("GITLAB_ACCESS_TOKEN")
+            .env_remove("OAUTH_TOKEN")
+            .env_remove("CI_JOB_TOKEN");
         command
     }
 

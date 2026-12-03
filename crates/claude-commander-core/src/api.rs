@@ -4136,6 +4136,14 @@ pub(crate) fn session_info_from_session(
     session: &WorktreeSession,
     project_name: &str,
 ) -> SessionInfo {
+    let branch_state = effective_pr_state(session.pr_state, session.pr_merged);
+    let has_open_links = session.open_linked_merge_requests();
+    // Older clients use either wire field to select sessions for bulk cleanup.
+    let pr_state = if has_open_links && branch_state == crate::git::PrState::Merged {
+        crate::git::PrState::Open
+    } else {
+        branch_state
+    };
     SessionInfo {
         id: session.id.as_uuid().to_string(),
         session_id: session.id,
@@ -4148,7 +4156,7 @@ pub(crate) fn session_info_from_session(
         project_name: project_name.to_string(),
         pr_number: session.pr_number,
         pr_url: session.pr_url.clone(),
-        pr_state: effective_pr_state(session.pr_state, session.pr_merged),
+        pr_state,
         pr_draft: session.pr_draft,
         pr_labels: session.pr_labels.clone(),
         review_decision: session.review_decision,
@@ -4158,7 +4166,7 @@ pub(crate) fn session_info_from_session(
         unread: session.unread,
         stack_parent_session_id: session.stack_parent_session_id,
         pr_base_branch: session.pr_base_branch.clone(),
-        pr_merged: session.pr_is_merged() && !session.open_linked_merge_requests(),
+        pr_merged: pr_state == crate::git::PrState::Merged,
         current_section: session.current_section.clone(),
         section_override: session.section_override.clone(),
         entered_section_at: Some(session.entered_section_at),
@@ -6569,6 +6577,9 @@ mod tests {
         svc.apply_pr_results(vec![(sid, PrCheckResult::Found(merged_branch))])
             .await
             .unwrap();
+        let wire = svc.find_session(&sid.to_string()).await.unwrap().unwrap();
+        assert!(!wire.pr_merged);
+        assert_eq!(wire.pr_state, PrState::Open);
         assert!(svc.delete_merged_session(&sid).await.is_err());
         assert!(svc.store.read().await.get_session(&sid).is_some());
         svc.apply_pr_results(vec![(sid, PrCheckResult::Found(branch.clone()))])
