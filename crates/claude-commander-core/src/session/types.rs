@@ -436,19 +436,46 @@ impl WorktreeSession {
     }
 
     pub(crate) fn primary_linked_merge_request(&self) -> Option<&crate::git::PrInfo> {
+        let branch = self.branch_review_for_display();
         self.linked_merge_requests
             .values()
             .map(|request| &request.info)
-            .filter(|request| Some(request.url.as_str()) != self.pr_url.as_deref())
+            .filter(|request| Some(request.url.as_str()) != branch)
             .max_by_key(|request| {
                 review_order(Some(request.state), request.created_at, &request.url)
             })
             .filter(|request| {
-                self.pr_url.as_deref().is_none_or(|url| {
+                branch.is_none_or(|url| {
                     review_order(Some(request.state), request.created_at, &request.url)
                         > review_order(self.pr_state, self.pr_created_at, url)
                 })
             })
+    }
+
+    pub(crate) fn branch_review_for_display(&self) -> Option<&str> {
+        self.pr_url.as_deref().filter(|url| {
+            !self
+                .linked_merge_requests
+                .values()
+                .any(|request| request.info.url == *url && request.checked_at > self.pr_checked_at)
+        })
+    }
+
+    pub(crate) fn open_linked_merge_requests(&self) -> bool {
+        let branch = self.branch_review_for_display();
+        self.linked_merge_requests.values().any(|request| {
+            if Some(request.info.url.as_str()) == branch {
+                self.pr_state == Some(crate::git::PrState::Open)
+            } else {
+                request.info.state == crate::git::PrState::Open
+            }
+        })
+    }
+
+    pub(crate) fn primary_review_url(&self) -> Option<&str> {
+        self.primary_linked_merge_request()
+            .map(|info| info.url.as_str())
+            .or_else(|| self.branch_review_for_display())
     }
 
     pub(crate) fn primary_open_review(&self) -> Option<&str> {
@@ -456,8 +483,7 @@ impl WorktreeSession {
         if let Some(request) = self.primary_linked_merge_request() {
             return (request.state == PrState::Open).then_some(request.url.as_str());
         }
-        self.pr_url
-            .as_deref()
+        self.branch_review_for_display()
             .filter(|_| self.pr_state == Some(PrState::Open))
     }
 
@@ -1744,6 +1770,7 @@ mod session_info_stack_node_tests {
             stack_parent_session_id: None,
             pr_base_branch: None,
             pr_merged: false,
+            has_open_linked_merge_requests: false,
             current_section: None,
             section_override: None,
             entered_section_at: None,

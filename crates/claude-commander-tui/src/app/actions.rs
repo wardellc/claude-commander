@@ -1893,7 +1893,7 @@ impl App {
             .backends
             .iter()
             .flat_map(|h| h.view.snapshot.sessions.iter())
-            .filter(|s| s.pr_merged || s.pr_state == claude_commander_core::git::PrState::Merged)
+            .filter(|s| s.can_cleanup_as_merged())
             .map(|s| (s.session_id, s.branch.clone()))
             .collect();
 
@@ -3225,7 +3225,16 @@ impl App {
                     Instant::now() + Duration::from_secs(3),
                 ));
             }
-            ConfirmAction::DeleteMergedPrSessions { session_ids } => {
+            ConfirmAction::DeleteMergedPrSessions { mut session_ids } => {
+                session_ids.retain(|id| {
+                    self.backends
+                        .iter()
+                        .flat_map(|handle| &handle.view.snapshot.sessions)
+                        .any(|session| session.session_id == *id && session.can_cleanup_as_merged())
+                });
+                if session_ids.is_empty() {
+                    return;
+                }
                 let total = session_ids.len();
                 // Drop selection now if the focused row is in the batch; the
                 // change-feed refresh clamps the cursor once they're gone.

@@ -1613,11 +1613,11 @@ impl CommanderService {
         let now = chrono::Utc::now();
         self.store
             .mutate(move |state| {
-                let previously_open = state
+                let previous_reviews = state
                     .sessions
                     .values()
                     .filter_map(|session| {
-                        Some((session.id, session.primary_open_review()?.to_owned()))
+                        Some((session.id, session.primary_review_url()?.to_owned()))
                     })
                     .collect::<HashMap<_, _>>();
                 // Read under the store's lock, so every stamp already stored
@@ -1677,7 +1677,7 @@ impl CommanderService {
                         session,
                         &sections,
                         now,
-                        previously_open.get(&session.id).map(String::as_str),
+                        previous_reviews.get(&session.id).map(String::as_str),
                     );
                 }
             })
@@ -2957,6 +2957,14 @@ impl CommanderService {
     /// Refresh and persist PR/MR metadata before returning, without a background loop.
     /// `None` refreshes all eligible sessions; `Some` restricts the host query to one.
     pub async fn refresh_pr_status(&self, session: Option<&SessionId>) -> Result<usize> {
+        self.refresh_reviews(session, true).await
+    }
+
+    async fn refresh_reviews(
+        &self,
+        session: Option<&SessionId>,
+        include_linked: bool,
+    ) -> Result<usize> {
         // Distinct from the TUI's `pr.refresh_status`, which only wakes the
         // background loop (`request_pr_refresh`) rather than calling this.
         self.telemetry.feature("pr.refresh_sync");
@@ -2964,17 +2972,25 @@ impl CommanderService {
             self.ensure_session_exists(id).await?;
         }
         self.reconcile_session_branches().await?;
-        self.fetch_pr_status(session).await
+        self.fetch_pr_status(session, include_linked).await
     }
 
-    async fn fetch_pr_status(&self, session: Option<&SessionId>) -> Result<usize> {
+    async fn fetch_pr_status(
+        &self,
+        session: Option<&SessionId>,
+        include_linked: bool,
+    ) -> Result<usize> {
         // Stamp the check as it starts, before any host query: whichever of two
         // overlapping checks started later saw the fresher host state, so it
         // must win however the two finish (see `apply_pr_results_at_epoch`).
         let checked_at = Utc::now();
         let (provider, epoch) = self.review_provider_snapshot().await;
         let targets = self.pr_refresh_targets(session).await?;
-        let linked = self.linked_review_targets(session).await;
+        let linked = if include_linked {
+            self.linked_review_targets(session).await
+        } else {
+            Vec::new()
+        };
         if targets.is_empty() && linked.is_empty() {
             return Ok(0);
         }
@@ -3007,6 +3023,7 @@ impl CommanderService {
             .iter()
             .filter(|(_, result)| matches!(result, PrCheckResult::FetchFailed))
             .count();
+        let failed_linked = linked.iter().filter(|(_, _, info)| info.is_none()).count();
         let count = results.len();
         if !self
             .apply_review_results(provider, epoch, checked_at, results, linked)
@@ -3017,9 +3034,9 @@ impl CommanderService {
             )
             .into());
         }
-        if failed > 0 {
+        if failed > 0 || failed_linked > 0 {
             return Err(crate::error::GitError::OperationFailed(format!(
-                "PR/MR metadata refresh failed for {failed} of {count} sessions; check code-host CLI authentication and connectivity",
+                "PR/MR metadata refresh failed for {failed} of {count} branch checks and {failed_linked} explicitly linked requests; check code-host CLI authentication and connectivity",
             )).into());
         }
         Ok(count)
@@ -3288,7 +3305,7 @@ impl CommanderService {
                 if let Err(e) = service.reconcile_session_branches().await {
                     debug!("reconcile_session_branches failed: {e}");
                 }
-                if let Err(e) = service.fetch_pr_status(None).await {
+                if let Err(e) = service.fetch_pr_status(None, true).await {
                     debug!("PR metadata refresh failed: {e}");
                 }
             }
@@ -4134,6 +4151,7 @@ pub(crate) fn session_info_from_session(
         stack_parent_session_id: session.stack_parent_session_id,
         pr_base_branch: session.pr_base_branch.clone(),
         pr_merged: session.pr_merged,
+        has_open_linked_merge_requests: session.open_linked_merge_requests(),
         current_section: session.current_section.clone(),
         section_override: session.section_override.clone(),
         entered_section_at: Some(session.entered_section_at),
@@ -4412,7 +4430,7 @@ impl CommanderService {
         budget: Duration,
     ) -> Result<Option<String>> {
         self.ensure_session_exists(id).await?;
-        match tokio::time::timeout(budget, self.refresh_pr_status(Some(id))).await {
+        match tokio::time::timeout(budget, self.refresh_reviews(Some(id), false)).await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 debug!(%error, "Jira lookup could not refresh review metadata; using cached metadata and names")
@@ -6462,6 +6480,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_newer_direct_observation_supersedes_an_unavailable_branch_check() {
+        use crate::git::{PrCheckResult, PrState, hosting::gitlab::MergeRequestUrl};
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (_, sid) = seed_project_session(&svc).await;
+        let mut review = approval_test_info();
+        review.url = "https://gitlab.example.com/team/repo/-/merge_requests/42".into();
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(review.clone()))])
+            .await
+            .unwrap();
+        let alias = "http://gitlab.example.com/team/repo/-/merge_requests/42";
+        let checked_at = Utc::now();
+        svc.persist_linked_merge_request(
+            sid,
+            MergeRequestUrl::parse(alias).unwrap(),
+            review.clone(),
+            checked_at,
+        )
+        .await
+        .unwrap();
+        review.state = PrState::Merged;
+        let (provider, epoch) = svc.review_provider_snapshot().await;
+        svc.apply_review_results(
+            provider,
+            epoch,
+            Utc::now(),
+            vec![(sid, PrCheckResult::FetchFailed)],
+            vec![(sid, alias.into(), Some(review))],
+        )
+        .await
+        .unwrap();
+        let reviews = svc.session_merge_requests(sid).await.unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].pr_state, PrState::Merged);
+        assert!(svc.unlink_merge_request(sid, alias).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn newest_open_link_drives_sections_until_it_settles() {
         use crate::git::{PrCheckResult, PrState};
         let dir = tempfile::TempDir::new().unwrap();
@@ -6491,10 +6547,12 @@ mod tests {
                 .as_deref(),
             Some("Waiting for Approval")
         );
-        svc.persist_linked_merge_request(sid, linked.clone(), checked_at)
+        let parse_link =
+            || crate::git::hosting::gitlab::MergeRequestUrl::parse(&linked.url).unwrap();
+        svc.persist_linked_merge_request(sid, parse_link(), linked.clone(), checked_at)
             .await
             .unwrap();
-        svc.persist_linked_merge_request(sid, linked.clone(), checked_at)
+        svc.persist_linked_merge_request(sid, parse_link(), linked.clone(), checked_at)
             .await
             .unwrap();
         assert_eq!(svc.session_merge_requests(sid).await.unwrap().len(), 2);

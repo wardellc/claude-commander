@@ -38,6 +38,10 @@ pr_base_branch: string | null,
  */
 pr_merged: boolean, 
 /**
+ * Open manual associations prevent this session from being removed by merged-review cleanup.
+ */
+has_open_linked_merge_requests: boolean, 
+/**
  * Cached section name the session currently sits in (`None` = catch-all).
  */
 current_section: string | null, 

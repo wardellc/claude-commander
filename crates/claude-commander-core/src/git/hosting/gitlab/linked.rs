@@ -17,14 +17,15 @@ pub(crate) struct LinkedMergeRequest {
 
 impl LinkedMergeRequest {
     pub fn update(&mut self, info: Option<PrInfo>, checked_at: DateTime<Utc>) {
+        let now = Utc::now();
         if self
             .checked_at
-            .is_some_and(|previous| previous > checked_at)
+            .is_some_and(|previous| previous > checked_at && previous <= now)
         {
             return;
         }
-        self.checked_at = Some(checked_at);
         if let Some(mut info) = info {
+            self.checked_at = Some(checked_at);
             if info.approval_summary.is_none()
                 && info.state == PrState::Open
                 && info.head_sha.is_some()
@@ -50,6 +51,14 @@ pub(crate) struct MergeRequestUrl {
 }
 
 impl MergeRequestUrl {
+    pub fn matches(&self, other: &str) -> bool {
+        Self::parse(other).is_ok_and(|other| {
+            self.host == other.host
+                && self.project.eq_ignore_ascii_case(&other.project)
+                && self.number == other.number
+        })
+    }
+
     pub fn parse(input: &str) -> Result<Self> {
         let invalid =
             || GitError::OperationFailed("Expected a full GitLab merge request URL".into());

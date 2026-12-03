@@ -9,16 +9,17 @@ use futures::{StreamExt, stream};
 use std::path::Path;
 
 pub(super) type LinkedReviewResult = (SessionId, String, Option<PrInfo>);
+pub(super) type LinkedReviewTarget = (SessionId, String, String);
 
 pub(super) async fn poll_linked_reviews(
-    targets: Vec<(SessionId, String)>,
+    targets: Vec<LinkedReviewTarget>,
 ) -> Vec<LinkedReviewResult> {
-    stream::iter(targets.into_iter().map(|(id, url)| async move {
+    stream::iter(targets.into_iter().map(|(id, key, url)| async move {
         let info = match MergeRequestUrl::parse(&url) {
             Ok(request) => request.fetch().await,
             Err(_) => None,
         };
-        (id, url, info)
+        (id, key, info)
     }))
     .buffer_unordered(PR_FANOUT_CONCURRENCY)
     .collect()
@@ -29,11 +30,11 @@ pub(super) fn assign_review_section(
     session: &mut WorktreeSession,
     sections: &[SectionConfig],
     now: DateTime<Utc>,
-    previously_open: Option<&str>,
+    previous_review: Option<&str>,
 ) {
     let current = session.primary_open_review();
     let restart = current.is_some()
-        && (current != previously_open
+        && (previous_review.is_some_and(|url| Some(url) != current)
             || crate::session::section::is_in_settled_review_section(session, sections));
     crate::session::section::apply_review_assignment(session, sections, now, restart);
 }
@@ -81,7 +82,7 @@ impl CommanderService {
             )
         })?;
         let url = info.url.clone();
-        self.persist_linked_merge_request(id, info, checked_at)
+        self.persist_linked_merge_request(id, request, info, checked_at)
             .await?;
         Ok(url)
     }
@@ -89,6 +90,7 @@ impl CommanderService {
     pub(super) async fn persist_linked_merge_request(
         &self,
         id: SessionId,
+        request: MergeRequestUrl,
         info: PrInfo,
         checked_at: DateTime<Utc>,
     ) -> Result<()> {
@@ -98,19 +100,26 @@ impl CommanderService {
                 let session = state
                     .get_session_mut(&id)
                     .ok_or(SessionError::NotFound(id))?;
-                let previously_open = session.primary_open_review().map(str::to_owned);
-                match session.linked_merge_requests.entry(info.url.clone()) {
-                    std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().update(Some(info), checked_at);
-                    }
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(LinkedMergeRequest {
+                let previous_review = session.primary_review_url().map(str::to_owned);
+                let canonical = MergeRequestUrl::parse(&info.url)?;
+                let existing = session
+                    .linked_merge_requests
+                    .iter_mut()
+                    .find(|(key, linked)| {
+                        request.matches(key) || canonical.matches(&linked.info.url)
+                    });
+                if let Some((_, linked)) = existing {
+                    linked.update(Some(info), checked_at);
+                } else {
+                    session.linked_merge_requests.insert(
+                        request.url,
+                        LinkedMergeRequest {
                             info,
                             checked_at: Some(checked_at),
-                        });
-                    }
+                        },
+                    );
                 }
-                assign_review_section(session, &sections, Utc::now(), previously_open.as_deref());
+                assign_review_section(session, &sections, Utc::now(), previous_review.as_deref());
                 Ok(())
             })
             .await
@@ -124,26 +133,20 @@ impl CommanderService {
                 let session = state
                     .get_session_mut(&id)
                     .ok_or(SessionError::NotFound(id))?;
-                let previously_open = session.primary_open_review().map(str::to_owned);
-                let removed = session.linked_merge_requests.remove(&request.url).is_some();
+                let previous_review = session.primary_review_url().map(str::to_owned);
+                let count = session.linked_merge_requests.len();
+                session.linked_merge_requests.retain(|key, linked| {
+                    !request.matches(key) && !request.matches(&linked.info.url)
+                });
+                let removed = session.linked_merge_requests.len() < count;
                 if removed {
-                    let restart =
-                        session.pr_number.is_none() && session.linked_merge_requests.is_empty();
-                    if restart {
-                        crate::session::section::apply_review_assignment(
-                            session,
-                            &sections,
-                            Utc::now(),
-                            true,
-                        );
-                    } else {
-                        assign_review_section(
-                            session,
-                            &sections,
-                            Utc::now(),
-                            previously_open.as_deref(),
-                        );
-                    }
+                    let restart = session.primary_review_url() != previous_review.as_deref();
+                    crate::session::section::apply_review_assignment(
+                        session,
+                        &sections,
+                        Utc::now(),
+                        restart,
+                    );
                 }
                 Ok(removed)
             })
@@ -153,12 +156,13 @@ impl CommanderService {
     pub async fn session_merge_requests(&self, id: SessionId) -> Result<Vec<SessionMergeRequest>> {
         let state = self.store.read().await;
         let session = state.get_session(&id).ok_or(SessionError::NotFound(id))?;
+        let branch = session.branch_review_for_display();
         let mut requests = session
             .linked_merge_requests
             .values()
             .filter_map(|request| {
                 let info = &request.info;
-                (Some(info.url.as_str()) != session.pr_url.as_deref()).then(|| {
+                (Some(info.url.as_str()) != branch).then(|| {
                     (
                         info.created_at,
                         SessionMergeRequest {
@@ -173,13 +177,13 @@ impl CommanderService {
                 })
             })
             .collect::<Vec<_>>();
-        if let (Some(url), Some(number)) = (&session.pr_url, session.pr_number)
+        if let (Some(url), Some(number)) = (branch, session.pr_number)
             && (MergeRequestUrl::parse(url).is_ok() || !requests.is_empty())
         {
             requests.push((
                 session.pr_created_at,
                 SessionMergeRequest {
-                    pr_url: url.clone(),
+                    pr_url: url.to_owned(),
                     pr_number: number,
                     pr_title: session.pr_title.clone(),
                     pr_state: effective_pr_state(session.pr_state, session.pr_merged),
@@ -201,7 +205,7 @@ impl CommanderService {
     pub(super) async fn linked_review_targets(
         &self,
         target: Option<&SessionId>,
-    ) -> Vec<(SessionId, String)> {
+    ) -> Vec<LinkedReviewTarget> {
         self.store
             .read()
             .await
@@ -211,8 +215,8 @@ impl CommanderService {
             .flat_map(|session| {
                 session
                     .linked_merge_requests
-                    .keys()
-                    .map(move |url| (session.id, url.clone()))
+                    .iter()
+                    .map(move |(key, linked)| (session.id, key.clone(), linked.info.url.clone()))
             })
             .collect()
     }
