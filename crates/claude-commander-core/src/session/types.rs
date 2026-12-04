@@ -189,6 +189,8 @@ pub struct WorktreeSession {
     pub pr_checks_status: Option<crate::git::ChecksStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pr_checks_observed_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub(crate) checks_started_at: Option<DateTime<Utc>>,
     /// Reviewer usernames on the hosted review. Empty when absent or unassigned.
     #[serde(default)]
     pub pr_reviewers: Vec<String>,
@@ -304,6 +306,7 @@ impl WorktreeSession {
             review_decision: None,
             pr_checks_status: None,
             pr_checks_observed_at: None,
+            checks_started_at: None,
             pr_reviewers: Vec::new(),
             approval_summary: None,
             pr_base_branch: None,
@@ -362,6 +365,7 @@ impl WorktreeSession {
             review_decision: None,
             pr_checks_status: None,
             pr_checks_observed_at: None,
+            checks_started_at: None,
             pr_reviewers: Vec::new(),
             approval_summary: None,
             pr_base_branch: None,
@@ -447,15 +451,23 @@ impl WorktreeSession {
     }
 
     pub(crate) fn primary_linked_merge_request(&self) -> Option<&crate::git::PrInfo> {
+        self.primary_linked_review_entry()
+            .map(|request| &request.info)
+    }
+
+    pub(crate) fn primary_linked_review_entry(
+        &self,
+    ) -> Option<&crate::git::hosting::gitlab::LinkedMergeRequest> {
         let branch = self.branch_review_for_display();
         self.linked_merge_requests
             .values()
-            .map(|request| &request.info)
-            .filter(|request| Some(request.url.as_str()) != branch)
+            .filter(|request| Some(request.info.url.as_str()) != branch)
             .max_by_key(|request| {
+                let request = &request.info;
                 review_order(Some(request.state), request.created_at, &request.url)
             })
             .filter(|request| {
+                let request = &request.info;
                 branch.is_none_or(|url| {
                     review_order(Some(request.state), request.created_at, &request.url)
                         > review_order(

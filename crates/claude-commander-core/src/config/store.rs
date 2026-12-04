@@ -62,7 +62,7 @@ impl StateStore {
     pub fn new(mut app_state: AppState) -> Result<Self> {
         let initial_approvals = startup_approval_observations(&mut app_state);
         let checks_started_at = chrono::Utc::now();
-        app_state.discard_checks_before(checks_started_at);
+        app_state.require_checks_since(checks_started_at);
         let state_path = Config::state_file_path()?;
         let lock_path = state_path.with_extension("json.lock");
 
@@ -94,7 +94,7 @@ impl StateStore {
     pub fn with_path(mut app_state: AppState, state_path: PathBuf) -> Self {
         let initial_approvals = startup_approval_observations(&mut app_state);
         let checks_started_at = chrono::Utc::now();
-        app_state.discard_checks_before(checks_started_at);
+        app_state.require_checks_since(checks_started_at);
         let lock_path = state_path.with_extension("json.lock");
         Self {
             state_path,
@@ -463,7 +463,7 @@ fn read_state_from_disk(
         .map_err(|e| ConfigError::LoadFailed(format!("Failed to parse state file: {}", e)))?;
 
     state.backfill_base_branch();
-    state.discard_checks_before(checks_started_at);
+    state.require_checks_since(checks_started_at);
     for ((id, url), initial) in initial_approvals {
         if let Some(summary) = state.sessions.get_mut(id).and_then(|session| match url {
             Some(url) => session

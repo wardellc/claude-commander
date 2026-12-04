@@ -220,10 +220,23 @@ pub async fn check_review_for_branch(
         )
         .await
     {
-        info.approval_summary = observation.approvals.map(Box::new);
-        info.checks_status = observation.checks;
+        apply_review_observation(info, observation);
     }
     result
+}
+
+fn apply_review_observation(
+    info: &mut PrInfo,
+    observation: crate::git::approval::GitlabReviewObservation,
+) {
+    if let Some(mut confirmed) = parse_merge_request(&observation.confirmation)
+        && confirmed.number == info.number
+    {
+        confirmed.url.clone_from(&info.url);
+        confirmed.checks_status = observation.checks;
+        *info = confirmed;
+    }
+    info.approval_summary = observation.approvals.map(Box::new);
 }
 
 pub(in crate::git) fn merge_request_pipeline_status(
@@ -766,6 +779,27 @@ mod tests {
             })),
             Some(ChecksStatus::Passing),
         );
+    }
+
+    #[test]
+    fn confirmed_pipeline_uses_the_confirmed_draft_state() {
+        let listed = serde_json::json!({
+            "iid": 7, "web_url": "https://example.com/team/repo/-/merge_requests/7",
+            "sha": "head", "state": "opened", "draft": false,
+        });
+        let mut info = parse_merge_request(&listed).unwrap();
+        let mut confirmation = listed;
+        confirmation["draft"] = serde_json::json!(true);
+        apply_review_observation(
+            &mut info,
+            crate::git::approval::GitlabReviewObservation {
+                approvals: None,
+                checks: Some(ChecksStatus::Passing),
+                confirmation,
+            },
+        );
+        assert!(info.is_draft);
+        assert_eq!(info.checks_status, Some(ChecksStatus::Passing));
     }
 
     #[test]

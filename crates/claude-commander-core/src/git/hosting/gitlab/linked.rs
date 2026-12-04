@@ -142,8 +142,7 @@ impl MergeRequestUrl {
             )
             .await
             {
-                info.approval_summary = observation.approvals.map(Box::new);
-                info.checks_status = observation.checks;
+                super::apply_review_observation(&mut info, observation);
             }
         } else {
             info.checks_status = super::merge_request_pipeline_status(&value);

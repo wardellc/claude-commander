@@ -258,19 +258,9 @@ impl AppState {
         }
     }
 
-    pub(crate) fn discard_checks_before(&mut self, started_at: chrono::DateTime<chrono::Utc>) {
+    pub(crate) fn require_checks_since(&mut self, started_at: chrono::DateTime<chrono::Utc>) {
         for session in self.sessions.values_mut() {
-            if session
-                .pr_checks_observed_at
-                .is_none_or(|at| at < started_at)
-            {
-                session.pr_checks_status = None;
-            }
-            for request in session.linked_merge_requests.values_mut() {
-                if request.checks_observed_at.is_none_or(|at| at < started_at) {
-                    request.info.checks_status = None;
-                }
-            }
+            session.checks_started_at = Some(started_at);
         }
     }
 

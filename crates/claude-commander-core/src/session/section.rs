@@ -171,7 +171,7 @@ fn assign_section_from(
         .filter(|&i| has_predicates(&sections[i]))
         .unwrap_or(0);
 
-    let review = session.primary_linked_merge_request();
+    let review = session.primary_linked_review_entry();
     for section in &sections[start..] {
         if has_predicates(section) && section_matches(session, review, section) {
             return SectionAssignment::Matched(section.name.clone());
@@ -462,11 +462,18 @@ pub fn rename_section(session: &mut WorktreeSession, old: &str, new: &str) -> bo
 
 fn section_matches(
     session: &WorktreeSession,
-    linked: Option<&crate::git::PrInfo>,
+    linked: Option<&crate::git::hosting::gitlab::LinkedMergeRequest>,
     section: &SectionConfig,
 ) -> bool {
-    let (approval_summary, state, draft, labels, has_review, decision, reviewers, checks) =
-        match linked {
+    let (checks, checked_at) = linked.map_or(
+        (session.pr_checks_status, session.pr_checks_observed_at),
+        |request| (request.info.checks_status, request.checks_observed_at),
+    );
+    let checks_are_fresh = session
+        .checks_started_at
+        .is_none_or(|start| checked_at.is_some_and(|at| at >= start));
+    let (approval_summary, state, draft, labels, has_review, decision, reviewers) =
+        match linked.map(|request| &request.info) {
             Some(review) => (
                 review.approval_summary.as_deref(),
                 Some(review.state),
@@ -475,7 +482,6 @@ fn section_matches(
                 true,
                 review.review_decision,
                 review.reviewers.as_slice(),
-                review.checks_status,
             ),
             None => (
                 session.approval_summary.as_ref(),
@@ -485,7 +491,6 @@ fn section_matches(
                 session.pr_number.is_some(),
                 session.review_decision,
                 session.pr_reviewers.as_slice(),
-                session.pr_checks_status,
             ),
         };
     if let Some(predicate) = &section.approval_status {
@@ -496,7 +501,7 @@ fn section_matches(
         }
     }
     if let Some(predicate) = &section.checks_status
-        && (!has_review || !predicate.matches(checks))
+        && (!has_review || !checks_are_fresh || !predicate.matches(checks))
     {
         return false;
     }

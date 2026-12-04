@@ -7110,9 +7110,22 @@ mod tests {
         assert_eq!(checks(&svc).await, Some(ChecksStatus::Passing));
         let restarted = service(&dir);
         restarted.store().reload_if_changed().await.unwrap();
-        assert_eq!(checks(&restarted).await, None);
-        restarted.store().mutate(|_| ()).await.unwrap();
-        assert_eq!(checks(&restarted).await, None);
+        restarted
+            .store()
+            .mutate(move |state| {
+                state.get_session_mut(&sid).unwrap().title.push('!');
+            })
+            .await
+            .unwrap();
+        assert_eq!(checks(&restarted).await, Some(ChecksStatus::Passing));
+        let ready = toml::from_str("name = 'Ready'\nchecks_status = 'passing'").unwrap();
+        assert!(matches!(
+            crate::session::section::assign_section(
+                restarted.store().read().await.get_session(&sid).unwrap(),
+                &[ready],
+            ),
+            crate::session::section::SectionAssignment::InProgress
+        ));
 
         svc.apply_pr_results(vec![(sid, PrCheckResult::NotFound)])
             .await

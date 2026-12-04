@@ -43,6 +43,7 @@ pub(super) async fn gitlab_review_observation(
 pub(super) struct GitlabReviewObservation {
     pub approvals: Option<ApprovalSummary>,
     pub checks: Option<super::ChecksStatus>,
+    pub confirmation: Value,
 }
 
 pub(super) async fn gitlab_review_observation_from(
@@ -81,6 +82,7 @@ async fn gitlab_from_commands(
         return Some(GitlabReviewObservation {
             approvals: None,
             checks,
+            confirmation,
         });
     }
     // GitLab doc/api/merge_requests.md, "Merge status": approval syncing is
@@ -100,7 +102,11 @@ async fn gitlab_from_commands(
             Some(expected_head),
         )),
     };
-    Some(GitlabReviewObservation { approvals, checks })
+    Some(GitlabReviewObservation {
+        approvals,
+        checks,
+        confirmation,
+    })
 }
 
 pub(super) async fn api_json(cmd: Command) -> Option<Value> {

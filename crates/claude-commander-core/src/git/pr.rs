@@ -231,8 +231,18 @@ pub async fn check_pr_for_branch(
         command
     };
     let check_fields = format!("{PR_LIST_FIELDS},statusCheckRollup");
-    let mut output = match super::hosting::review_output(command(&check_fields), "gh pr list").await
-    {
+    let optional_checks = super::hosting::review_output_with_timeout(
+        command(&check_fields),
+        "gh pr list with checks",
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    // Preserve ordinary review metadata when Checks access is unavailable or slow.
+    let listing = match optional_checks {
+        Ok(output) if output.status.success() => Ok(output),
+        _ => super::hosting::review_output(command(PR_LIST_FIELDS), "gh pr list").await,
+    };
+    let output = match listing {
         Ok(output) => output,
         Err(e) => {
             debug!("gh pr list spawn failed for branch {}: {}", branch, e);
@@ -240,12 +250,6 @@ pub async fn check_pr_for_branch(
         }
     };
 
-    if !output.status.success()
-        // The Checks permission is optional. Review metadata remains usable if GitHub denies the rollup.
-        && let Ok(fallback) = super::hosting::review_output(command(PR_LIST_FIELDS), "gh pr list").await
-    {
-        output = fallback;
-    }
     if !output.status.success() {
         debug!(
             "gh pr list failed for branch {}: {}",
