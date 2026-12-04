@@ -27,6 +27,12 @@ fn calendar_time(value: &str) -> Result<DateTime<Local>> {
     if let Ok(time) = DateTime::parse_from_rfc3339(value) {
         return Ok(time.with_timezone(&Local));
     }
+    if let Some(zone) = value.get(16..)
+        && (zone == "Z" || zone.starts_with(['+', '-']))
+        && let Ok(time) = DateTime::parse_from_rfc3339(&format!("{}:00{zone}", &value[..16]))
+    {
+        return Ok(time.with_timezone(&Local));
+    }
     let local = NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .ok()
         .and_then(|date| date.and_hms_opt(0, 0, 0))
@@ -60,7 +66,9 @@ fn wake_time(args: &SnoozeArgs, now: DateTime<Local>) -> Result<DateTime<Local>>
 pub async fn run(args: &SnoozeArgs) -> Result<()> {
     let wake = wake_time(args, Local::now())?;
     let port = std::env::var("CC_GUI_PORT")
-        .unwrap_or_else(|_| "43188".into())
+        .ok()
+        .filter(|port| !port.is_empty())
+        .unwrap_or_else(|| "43188".into())
         .parse::<u16>()
         .ok()
         .filter(|port| *port > 0)
@@ -147,6 +155,10 @@ mod tests {
         assert_eq!(
             calendar_time("2027-01-04T09:00:00+02:00").unwrap(),
             calendar_time("2027-01-04T07:00:00Z").unwrap()
+        );
+        assert_eq!(
+            calendar_time("2027-01-04T09:00+02:00").unwrap(),
+            calendar_time("2027-01-04T07:00Z").unwrap()
         );
         assert!(calendar_time("2027-02-30").is_err());
     }
