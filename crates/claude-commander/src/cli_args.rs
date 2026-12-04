@@ -245,7 +245,12 @@ pub enum Commands {
 #[derive(Args)]
 pub struct SnoozeArgs {
     /// Duration in minutes, hours, days, or weeks, such as 24h or 2d.
-    #[arg(long = "for", required_unless_present = "until", conflicts_with = "until", value_name = "DURATION")]
+    #[arg(
+        long = "for",
+        required_unless_present = "until",
+        conflicts_with = "until",
+        value_name = "DURATION"
+    )]
     pub duration: Option<String>,
     /// Wake date at local midnight, or an ISO date-time with an optional offset.
     #[arg(long)]
