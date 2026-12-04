@@ -19,6 +19,7 @@ use crate::cli_args::{Cli, Commands, ReviewCommand, SetReviewedArgs, cli_referen
 
 mod cli_args;
 mod serve;
+mod snooze;
 
 /// This binary's name and version. Everything user-facing (`--version`, the
 /// startup log line, the telemetry frontend) comes from this package's
@@ -405,6 +406,9 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if let Some(Commands::Snooze(ref args)) = cli.command {
+        return snooze::run(args).await;
+    }
 
     // Load configuration
     let config = Config::load().unwrap_or_else(|e| {
@@ -418,7 +422,7 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Some(Commands::AgentEvent | Commands::AgentHooks { .. }) => {
+        Some(Commands::AgentEvent | Commands::AgentHooks { .. } | Commands::Snooze(_)) => {
             unreachable!("handled before configuration")
         }
         None | Some(Commands::Tui) => {
