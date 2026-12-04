@@ -136,8 +136,10 @@ impl AppState {
             session.pr_checked_at = (session.pr_url.is_some()
                 && session.branch_review_for_display().is_none())
             .then_some(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
+            session.pr_checks_observed_at = None;
             for request in session.linked_merge_requests.values_mut() {
                 request.checked_at = None;
+                request.checks_observed_at = None;
             }
         }
         serde_json::to_value(&visible)
@@ -251,6 +253,22 @@ impl AppState {
             for request in session.linked_merge_requests.values_mut() {
                 if let Some(summary) = &mut request.info.approval_summary {
                     summary.stale = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn discard_checks_before(&mut self, started_at: chrono::DateTime<chrono::Utc>) {
+        for session in self.sessions.values_mut() {
+            if session
+                .pr_checks_observed_at
+                .is_none_or(|at| at < started_at)
+            {
+                session.pr_checks_status = None;
+            }
+            for request in session.linked_merge_requests.values_mut() {
+                if request.checks_observed_at.is_none_or(|at| at < started_at) {
+                    request.info.checks_status = None;
                 }
             }
         }

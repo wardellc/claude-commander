@@ -187,6 +187,8 @@ pub struct WorktreeSession {
     /// poll observes it and whenever there is no review.
     #[serde(default)]
     pub pr_checks_status: Option<crate::git::ChecksStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pr_checks_observed_at: Option<DateTime<Utc>>,
     /// Reviewer usernames on the hosted review. Empty when absent or unassigned.
     #[serde(default)]
     pub pr_reviewers: Vec<String>,
@@ -301,6 +303,7 @@ impl WorktreeSession {
             pr_labels: Vec::new(),
             review_decision: None,
             pr_checks_status: None,
+            pr_checks_observed_at: None,
             pr_reviewers: Vec::new(),
             approval_summary: None,
             pr_base_branch: None,
@@ -358,6 +361,7 @@ impl WorktreeSession {
             pr_labels: Vec::new(),
             review_decision: None,
             pr_checks_status: None,
+            pr_checks_observed_at: None,
             pr_reviewers: Vec::new(),
             approval_summary: None,
             pr_base_branch: None,
@@ -545,6 +549,21 @@ impl WorktreeSession {
     ) -> bool {
         self.pr_checked_at
             .is_none_or(|stored| stored <= checked_at || stored > now)
+    }
+
+    pub(crate) fn record_pr_checks(
+        &mut self,
+        status: Option<crate::git::ChecksStatus>,
+        checked_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) {
+        if self
+            .pr_checks_observed_at
+            .is_none_or(|saved| saved <= checked_at || saved > now)
+        {
+            self.pr_checks_status = status;
+            self.pr_checks_observed_at = Some(checked_at);
+        }
     }
 
     /// True when the session's PR is merged on GitHub. Honours the legacy

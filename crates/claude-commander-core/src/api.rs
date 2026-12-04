@@ -1651,15 +1651,16 @@ impl CommanderService {
                             session.pr_labels = info.labels.clone();
                             session.pr_merged = info.merged();
                             session.review_decision = info.review_decision;
-                            session.pr_checks_status = info.checks_status;
+                            session.record_pr_checks(info.checks_status, checked_at, decided_at);
                             session.pr_reviewers = info.reviewers.clone();
                             session.pr_base_branch = info.base_ref_name.clone();
                         }
                         PrCheckResult::NotFound => {
                             session.clear_review_metadata();
+                            session.record_pr_checks(None, checked_at, decided_at);
                         }
                         PrCheckResult::FetchFailed => {
-                            session.pr_checks_status = None;
+                            session.record_pr_checks(None, checked_at, decided_at);
                             if let Some(summary) = &mut session.approval_summary {
                                 summary.stale = true;
                             }
@@ -7081,6 +7082,38 @@ mod tests {
             .unwrap();
         assert_eq!(checks(&svc).await, Some(ChecksStatus::Pending));
 
+        let (provider, epoch) = svc.review_provider_snapshot().await;
+        let older_poll_started_at = Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        let invalidated_at = Utc::now();
+        svc.apply_pr_results_at_epoch(
+            provider,
+            epoch,
+            invalidated_at,
+            vec![(sid, PrCheckResult::FetchFailed)],
+        )
+        .await
+        .unwrap();
+        svc.apply_pr_results_at_epoch(
+            provider,
+            epoch,
+            older_poll_started_at,
+            vec![(sid, found(Some(ChecksStatus::Passing)))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(checks(&svc).await, None);
+
+        svc.apply_pr_results(vec![(sid, found(Some(ChecksStatus::Passing)))])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, Some(ChecksStatus::Passing));
+        let restarted = service(&dir);
+        restarted.store().reload_if_changed().await.unwrap();
+        assert_eq!(checks(&restarted).await, None);
+        restarted.store().mutate(|_| ()).await.unwrap();
+        assert_eq!(checks(&restarted).await, None);
+
         svc.apply_pr_results(vec![(sid, PrCheckResult::NotFound)])
             .await
             .unwrap();
@@ -9040,6 +9073,13 @@ fi
                         Some(number)
                     );
                     assert_eq!(state.get_session(&second_id).unwrap().pr_number, None);
+                    assert!(
+                        state
+                            .get_session(&first_id)
+                            .unwrap()
+                            .pr_checks_status
+                            .is_none()
+                    );
                     assert_eq!(
                         state
                             .get_session(&first_id)
@@ -9100,6 +9140,9 @@ if [ -f "$CC_TEST_PR_REFRESH_FAIL" ]; then exit 1; fi
 if [ "$1" = "api" ]; then
   printf '%s' '{"data":{"repository":{"pullRequest":{"headRefOid":"head","reviewDecision":"APPROVED","latestOpinionatedReviews":{"totalCount":1,"nodes":[{"author":{"login":"owner"},"state":"APPROVED"}]}}}}}'
 else
+  for arg in "$@"; do
+    case "$arg" in *statusCheckRollup*) printf '%s\n' 'GraphQL: Resource not accessible by personal access token' >&2; exit 1 ;; esac
+  done
   printf '%s' '[{"number":42,"title":"JIRA-123 review","url":"https://github.com/example/repo/pull/42","state":"OPEN","headRefOid":"head"}]'
 fi
 "#,

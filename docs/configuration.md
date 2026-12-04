@@ -1069,6 +1069,9 @@ poll, together with the other PR fields.
 having been observed. In the second case, and for a session without a PR/MR, no
 `checks_status` predicate matches.
 
+After a restart or a failed refresh, the rule waits for a fresh observation.
+If GitHub denies access to its check rollup, other review metadata remains available.
+
 When a linked merge request drives section placement, the rule uses that merge
 request's pipeline and approval status.
 

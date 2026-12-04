@@ -16,7 +16,7 @@ use tracing::debug;
 // below and `crate::git::{PrState, ReviewDecision}` paths keep working.
 pub use claude_commander_protocol::pr::{PrState, ReviewDecision};
 
-const PR_LIST_JSON_FIELDS: &str = "number,title,url,state,isDraft,labels,baseRefName,headRefOid,reviewDecision,statusCheckRollup,reviewRequests,latestReviews,createdAt,closedAt,mergedAt";
+const PR_LIST_FIELDS: &str = "number,title,url,state,isDraft,labels,baseRefName,headRefOid,reviewDecision,reviewRequests,latestReviews,createdAt,closedAt,mergedAt";
 
 /// PR metadata returned by `gh pr list` for the session list view.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -221,22 +221,18 @@ pub async fn check_pr_for_branch(
     branch: &str,
     branch_owned_since: DateTime<Utc>,
 ) -> PrCheckResult {
-    let mut command = gh_command();
-    command
-        .args([
-            "pr",
-            "list",
-            "--head",
-            branch,
-            "--state",
-            "all",
-            "--json",
-            PR_LIST_JSON_FIELDS,
-            "--limit",
-            "5",
-        ])
-        .current_dir(repo_path);
-    let output = match super::hosting::review_output(command, "gh pr list").await {
+    let command = |fields: &str| {
+        let mut command = gh_command();
+        command
+            .args([
+                "pr", "list", "--head", branch, "--state", "all", "--json", fields, "--limit", "5",
+            ])
+            .current_dir(repo_path);
+        command
+    };
+    let check_fields = format!("{PR_LIST_FIELDS},statusCheckRollup");
+    let mut output = match super::hosting::review_output(command(&check_fields), "gh pr list").await
+    {
         Ok(output) => output,
         Err(e) => {
             debug!("gh pr list spawn failed for branch {}: {}", branch, e);
@@ -244,6 +240,12 @@ pub async fn check_pr_for_branch(
         }
     };
 
+    if !output.status.success()
+        // The Checks permission is optional. Review metadata remains usable if GitHub denies the rollup.
+        && let Ok(fallback) = super::hosting::review_output(command(PR_LIST_FIELDS), "gh pr list").await
+    {
+        output = fallback;
+    }
     if !output.status.success() {
         debug!(
             "gh pr list failed for branch {}: {}",
@@ -257,12 +259,15 @@ pub async fn check_pr_for_branch(
         return PrCheckResult::FetchFailed;
     };
     let mut result = parse_pr_list_json(&json, branch_owned_since);
-    if let PrCheckResult::Found(info) = &mut result {
-        info.approval_summary =
-            super::approval::github_approvals(repo_path, &info.url, info.number)
-                .await
-                .filter(|summary| summary.head_sha.is_some() && summary.head_sha == info.head_sha)
-                .map(Box::new);
+    if let PrCheckResult::Found(info) = &mut result
+        && let Some(summary) =
+            super::approval::github_approvals(repo_path, &info.url, info.number).await
+    {
+        if summary.head_sha.is_some() && summary.head_sha == info.head_sha {
+            info.approval_summary = Some(Box::new(summary));
+        } else {
+            info.checks_status = None;
+        }
     }
     result
 }
@@ -903,15 +908,6 @@ mod tests {
         assert_eq!(
             parse_pr_list_checks(&serde_json::json!(checks)),
             Some(ChecksStatus::Failing)
-        );
-    }
-
-    #[test]
-    fn pr_list_requests_the_checks_rollup() {
-        assert!(
-            PR_LIST_JSON_FIELDS
-                .split(',')
-                .any(|f| f == "statusCheckRollup")
         );
     }
 

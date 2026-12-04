@@ -230,9 +230,7 @@ pub(in crate::git) fn merge_request_pipeline_status(
     value: &serde_json::Value,
 ) -> Option<ChecksStatus> {
     let pipeline = value.get("head_pipeline")?;
-    if let Some(sha) = pipeline["sha"].as_str()
-        && value["sha"].as_str() != Some(sha)
-    {
+    if !pipeline.is_null() && pipeline["sha"].as_str() != Some(value["sha"].as_str()?) {
         return None;
     }
     Some(gitlab_pipeline_status(pipeline))
@@ -746,9 +744,9 @@ mod tests {
             (Some("running"), ChecksStatus::Pending),
         ] {
             let pipeline = status
-                .map(|value| format!(r#"{{"status":"{value}"}}"#))
+                .map(|value| format!(r#"{{"sha":"head","status":"{value}"}}"#))
                 .unwrap_or_else(|| "null".to_owned());
-            let json = format!(r#"{{"iid":7,"head_pipeline":{pipeline}}}"#);
+            let json = format!(r#"{{"iid":7,"sha":"head","head_pipeline":{pipeline}}}"#);
             assert_eq!(
                 merge_request_pipeline_status(&serde_json::from_str(&json).unwrap()),
                 Some(expected),

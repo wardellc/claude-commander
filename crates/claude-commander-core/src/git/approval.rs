@@ -560,7 +560,7 @@ mod tests {
         let result = gitlab_from_commands(
             denied(),
             denied(),
-            json_command(json!({"sha":"head","head_pipeline":{"status":"running"}})),
+            json_command(json!({"sha":"head","head_pipeline":{"sha":"head","status":"running"}})),
             "head",
         )
         .await

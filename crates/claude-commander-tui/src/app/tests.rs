@@ -13961,6 +13961,59 @@ async fn sections_multiselect_checks_several_values_and_cancels_as_a_unit() {
     assert!(matches!(app.ui_state.modal, Modal::Settings(_)));
 }
 
+#[tokio::test]
+async fn checks_predicate_is_visible_and_uses_the_sections_choice_control() {
+    use claude_commander_core::git::ChecksStatus;
+    use claude_commander_core::session::{SectionConfig, section::OneOrMany};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut app = make_test_app();
+    app.config.sections = vec![SectionConfig {
+        name: "Review".into(),
+        ..Default::default()
+    }];
+    app.service.update_config(app.config.clone()).unwrap();
+    open_general_settings_on(&mut app, "branch_prefix");
+    let Modal::Settings(state) = &mut app.ui_state.modal else {
+        unreachable!()
+    };
+    state.tab = SettingsTab::Sections;
+    state.sections_state.focus = SectionsFocus::Predicates;
+    state.sections_state.pred_selected = 8;
+    let mut terminal = Terminal::new(TestBackend::new(100, 18)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    assert!((0..buffer.area.height).any(|y| {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+            .contains("checks_status")
+    }));
+
+    for (exit, should_save) in [(KeyCode::Esc, false), (KeyCode::Enter, true)] {
+        for code in [
+            KeyCode::Char(' '),
+            KeyCode::Char(' '),
+            KeyCode::Down,
+            KeyCode::Char(' '),
+            exit,
+        ] {
+            app.handle_input(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+                .await;
+        }
+        let value = &app.config.sections[0].checks_status;
+        if should_save {
+            assert!(
+                matches!(value, Some(OneOrMany::Any(values)) if values == &[ChecksStatus::Passing, ChecksStatus::Failing])
+            );
+        } else {
+            assert!(value.is_none());
+        }
+        assert!(matches!(app.ui_state.modal, Modal::Settings(_)));
+    }
+}
+
 /// A GitLab hostname edit goes through the service's code-host path, as a
 /// provider change does, so the cached glab probe is reset and PRs refetched
 /// rather than the hostname only being written to config.

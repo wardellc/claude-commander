@@ -116,6 +116,7 @@ impl CommanderService {
                         LinkedMergeRequest {
                             info,
                             checked_at: Some(checked_at),
+                            checks_observed_at: Some(checked_at),
                         },
                     );
                 }

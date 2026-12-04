@@ -13,6 +13,8 @@ use crate::git::{PrInfo, PrState};
 pub(crate) struct LinkedMergeRequest {
     pub info: PrInfo,
     pub checked_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_observed_at: Option<DateTime<Utc>>,
 }
 
 impl LinkedMergeRequest {
@@ -23,6 +25,12 @@ impl LinkedMergeRequest {
             .is_some_and(|previous| previous > checked_at && previous <= now)
         {
             return;
+        }
+        let checks_current = self
+            .checks_observed_at
+            .is_none_or(|saved| saved <= checked_at || saved > now);
+        if checks_current {
+            self.checks_observed_at = Some(checked_at);
         }
         if let Some(mut info) = info {
             self.checked_at = Some(checked_at);
@@ -36,9 +44,14 @@ impl LinkedMergeRequest {
                     summary.stale = true;
                 }
             }
+            if !checks_current {
+                info.checks_status = self.info.checks_status;
+            }
             self.info = info;
         } else {
-            self.info.checks_status = None;
+            if checks_current {
+                self.info.checks_status = None;
+            }
             if let Some(summary) = &mut self.info.approval_summary {
                 summary.stale = true;
             }
