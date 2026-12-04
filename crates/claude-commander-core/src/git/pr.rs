@@ -8,12 +8,15 @@ use crate::git::gh_command;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 // PR state + review decision are network wire enums; they live in the shared
 // `claude-commander-protocol` crate and are re-exported here so the PR logic
 // below and `crate::git::{PrState, ReviewDecision}` paths keep working.
 pub use claude_commander_protocol::pr::{PrState, ReviewDecision};
+
+const PR_LIST_FIELDS: &str = "number,title,url,state,isDraft,labels,baseRefName,headRefOid,reviewDecision,reviewRequests,latestReviews,createdAt,closedAt,mergedAt";
 
 /// PR metadata returned by `gh pr list` for the session list view.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -30,6 +33,10 @@ pub struct PrInfo {
     /// GitHub-derived review decision; `None` when no decision has been
     /// formed (e.g. no reviews requested) or the field is absent.
     pub review_decision: Option<ReviewDecision>,
+    /// Aggregate checks/pipeline status; `None` when the poll did not observe
+    /// it, which is distinct from [`ChecksStatus::None`] (no checks configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_status: Option<ChecksStatus>,
     /// Reviewer logins (users only) — union of requested reviewers and
     /// authors of any submitted review. Deduplicated, sorted.
     pub reviewers: Vec<String>,
@@ -119,7 +126,8 @@ pub struct PrLabel {
 }
 
 /// Aggregate CI/checks status derived from `statusCheckRollup`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChecksStatus {
     Passing,
     Failing,
@@ -213,21 +221,28 @@ pub async fn check_pr_for_branch(
     branch: &str,
     branch_owned_since: DateTime<Utc>,
 ) -> PrCheckResult {
-    let mut command = gh_command();
-    command.args([
-            "pr",
-            "list",
-            "--head",
-            branch,
-            "--state",
-            "all",
-            "--json",
-            "number,title,url,state,isDraft,labels,baseRefName,headRefOid,reviewDecision,reviewRequests,latestReviews,createdAt,closedAt,mergedAt",
-            "--limit",
-            "5",
-        ])
-        .current_dir(repo_path);
-    let output = match super::hosting::review_output(command, "gh pr list").await {
+    let command = |fields: &str| {
+        let mut command = gh_command();
+        command
+            .args([
+                "pr", "list", "--head", branch, "--state", "all", "--json", fields, "--limit", "5",
+            ])
+            .current_dir(repo_path);
+        command
+    };
+    let check_fields = format!("{PR_LIST_FIELDS},statusCheckRollup");
+    let optional_checks = super::hosting::review_output_with_timeout(
+        command(&check_fields),
+        "gh pr list with checks",
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    // Preserve ordinary review metadata when Checks access is unavailable or slow.
+    let listing = match optional_checks {
+        Ok(output) if output.status.success() => Ok(output),
+        _ => super::hosting::review_output(command(PR_LIST_FIELDS), "gh pr list").await,
+    };
+    let output = match listing {
         Ok(output) => output,
         Err(e) => {
             debug!("gh pr list spawn failed for branch {}: {}", branch, e);
@@ -248,12 +263,15 @@ pub async fn check_pr_for_branch(
         return PrCheckResult::FetchFailed;
     };
     let mut result = parse_pr_list_json(&json, branch_owned_since);
-    if let PrCheckResult::Found(info) = &mut result {
-        info.approval_summary =
-            super::approval::github_approvals(repo_path, &info.url, info.number)
-                .await
-                .filter(|summary| summary.head_sha.is_some() && summary.head_sha == info.head_sha)
-                .map(Box::new);
+    if let PrCheckResult::Found(info) = &mut result
+        && let Some(summary) =
+            super::approval::github_approvals(repo_path, &info.url, info.number).await
+    {
+        if summary.head_sha.is_some() && summary.head_sha == info.head_sha {
+            info.approval_summary = Some(Box::new(summary));
+        } else {
+            info.checks_status = None;
+        }
     }
     result
 }
@@ -415,9 +433,20 @@ fn parse_pr_entry(v: &serde_json::Value) -> Option<PrInfo> {
         is_draft,
         labels,
         review_decision,
+        checks_status: parse_pr_list_checks(&v["statusCheckRollup"]),
         reviewers,
         base_ref_name,
     })
+}
+
+fn parse_pr_list_checks(rollup: &serde_json::Value) -> Option<ChecksStatus> {
+    let checks = rollup.as_array()?;
+    let status = parse_checks_rollup(rollup);
+    // gh exports only the first 100 checks, without the pagination flag.
+    if checks.len() >= 100 && status == ChecksStatus::Passing {
+        return Some(ChecksStatus::Pending);
+    }
+    Some(status)
 }
 
 /// Fetch enriched PR details for a specific PR number via `gh pr view`.
@@ -496,9 +525,9 @@ fn parse_enriched_pr_json(json: &str, pr_number: u32) -> Option<EnrichedPrInfo> 
 
 /// Derive aggregate checks status from the `statusCheckRollup` array.
 ///
-/// - Any `FAILURE` → `Failing`
-/// - Any `null` or `PENDING` (without failures) → `Pending`
-/// - All `SUCCESS` or `NEUTRAL` → `Passing`
+/// - Any `FAILURE` or legacy status `ERROR` → `Failing`
+/// - Any unfinished or unrecognized check without failures → `Pending`
+/// - All `SUCCESS`, `NEUTRAL`, or `SKIPPED` → `Passing`
 /// - Empty array → `None`
 fn parse_checks_rollup(value: &serde_json::Value) -> ChecksStatus {
     let Some(arr) = value.as_array() else {
@@ -510,8 +539,9 @@ fn parse_checks_rollup(value: &serde_json::Value) -> ChecksStatus {
 
     let mut has_pending = false;
     for check in arr {
-        match check["conclusion"].as_str() {
-            Some("FAILURE") => return ChecksStatus::Failing,
+        // GitHub puts CheckRun conclusions and StatusContext states in the same rollup.
+        match check["conclusion"].as_str().or(check["state"].as_str()) {
+            Some("FAILURE" | "ERROR") => return ChecksStatus::Failing,
             Some("SUCCESS") | Some("NEUTRAL") | Some("SKIPPED") => {}
             // null, "PENDING", or anything else → pending
             _ => has_pending = true,
@@ -830,6 +860,74 @@ mod tests {
             let result = parse_pr_list_json(&json, owned_since());
             let info = result.info().expect("parses");
             assert_eq!(info.review_decision, expected, "for raw={raw}");
+        }
+    }
+
+    #[test]
+    fn pr_list_entry_carries_the_checks_rollup() {
+        for (rollup, expected) in [
+            (
+                r#"[{"conclusion":"NEUTRAL"},{"state":"SUCCESS"}]"#,
+                ChecksStatus::Passing,
+            ),
+            (
+                r#"[{"conclusion":"SUCCESS"},{"conclusion":"FAILURE"}]"#,
+                ChecksStatus::Failing,
+            ),
+            (
+                r#"[{"conclusion":"SUCCESS"},{"state":"ERROR"}]"#,
+                ChecksStatus::Failing,
+            ),
+            (
+                r#"[{"conclusion":"SUCCESS"},{"conclusion":null}]"#,
+                ChecksStatus::Pending,
+            ),
+            ("[]", ChecksStatus::None),
+        ] {
+            let v: serde_json::Value = serde_json::from_str(&format!(
+                r#"{{"number":1,"url":"u","state":"OPEN","statusCheckRollup":{rollup}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                parse_pr_entry(&v).unwrap().checks_status,
+                Some(expected),
+                "rollup={rollup}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_list_does_not_treat_a_potentially_truncated_rollup_as_passing() {
+        let mut checks = vec![serde_json::json!({"conclusion": "SUCCESS"}); 99];
+        assert_eq!(
+            parse_pr_list_checks(&serde_json::json!(checks)),
+            Some(ChecksStatus::Passing)
+        );
+        checks.push(serde_json::json!({"state": "SUCCESS"}));
+        assert_eq!(
+            parse_pr_list_checks(&serde_json::json!(checks)),
+            Some(ChecksStatus::Pending)
+        );
+        checks[0] = serde_json::json!({"state": "FAILURE"});
+        assert_eq!(
+            parse_pr_list_checks(&serde_json::json!(checks)),
+            Some(ChecksStatus::Failing)
+        );
+    }
+
+    #[test]
+    fn checks_status_serialises_as_snake_case() {
+        for (status, raw) in [
+            (ChecksStatus::Passing, "passing"),
+            (ChecksStatus::Failing, "failing"),
+            (ChecksStatus::Pending, "pending"),
+            (ChecksStatus::None, "none"),
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), raw);
+            assert_eq!(
+                serde_json::from_value::<ChecksStatus>(serde_json::json!(raw)).unwrap(),
+                status
+            );
         }
     }
 

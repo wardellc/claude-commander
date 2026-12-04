@@ -41,6 +41,7 @@ pub struct StateStore {
     /// newer observations retain their persisted freshness, including failures
     /// recorded by another process.
     initial_approvals: Arc<InitialApprovals>,
+    checks_started_at: chrono::DateTime<chrono::Utc>,
     /// Modification time of the state file at last read/write (for change detection)
     last_mtime: Arc<RwLock<Option<SystemTime>>>,
     /// [`AppState::client_visible`] of the cached `state`, kept beside it so
@@ -60,6 +61,8 @@ impl StateStore {
     /// Create a new StateStore from an already-loaded AppState.
     pub fn new(mut app_state: AppState) -> Result<Self> {
         let initial_approvals = startup_approval_observations(&mut app_state);
+        let checks_started_at = chrono::Utc::now();
+        app_state.require_checks_since(checks_started_at);
         let state_path = Config::state_file_path()?;
         let lock_path = state_path.with_extension("json.lock");
 
@@ -79,6 +82,7 @@ impl StateStore {
             lock_path,
             state: Arc::new(RwLock::new(app_state)),
             initial_approvals,
+            checks_started_at,
             last_mtime: Arc::new(RwLock::new(mtime)),
             visible: Arc::default(),
             generation: Arc::new(watch::Sender::new(0)),
@@ -89,12 +93,15 @@ impl StateStore {
     /// is its startup snapshot; this constructor does not load the file.
     pub fn with_path(mut app_state: AppState, state_path: PathBuf) -> Self {
         let initial_approvals = startup_approval_observations(&mut app_state);
+        let checks_started_at = chrono::Utc::now();
+        app_state.require_checks_since(checks_started_at);
         let lock_path = state_path.with_extension("json.lock");
         Self {
             state_path,
             lock_path,
             state: Arc::new(RwLock::new(app_state)),
             initial_approvals,
+            checks_started_at,
             last_mtime: Arc::new(RwLock::new(None)),
             visible: Arc::default(),
             generation: Arc::new(watch::Sender::new(0)),
@@ -194,7 +201,11 @@ impl StateStore {
             )))
         })?;
 
-        let mut disk_state = read_state_from_disk(&self.state_path, &self.initial_approvals)?;
+        let mut disk_state = read_state_from_disk(
+            &self.state_path,
+            &self.initial_approvals,
+            self.checks_started_at,
+        )?;
         if disk_state.set_install_id_if_absent(candidate) {
             disk_state.version = env!("CARGO_PKG_VERSION").to_string();
             atomic_write(&self.state_path, &disk_state)?;
@@ -245,6 +256,7 @@ impl StateStore {
         let state_path = self.state_path.clone();
         let lock_path = self.lock_path.clone();
         let initial_approvals = self.initial_approvals.clone();
+        let checks_started_at = self.checks_started_at;
 
         // Run the entire lock-read-modify-write cycle on a blocking thread
         // because flock() is a blocking syscall
@@ -258,7 +270,8 @@ impl StateStore {
                     )))
                 })?;
 
-                let mut disk_state = read_state_from_disk(&state_path, &initial_approvals)?;
+                let mut disk_state =
+                    read_state_from_disk(&state_path, &initial_approvals, checks_started_at)?;
 
                 // Apply the closure — if it fails, bail without writing
                 let before = serde_json::to_vec(&disk_state).map_err(save_failed)?;
@@ -309,6 +322,7 @@ impl StateStore {
         let state_path = self.state_path.clone();
         let lock_path = self.lock_path.clone();
         let initial_approvals = self.initial_approvals.clone();
+        let checks_started_at = self.checks_started_at;
 
         let loaded = tokio::task::spawn_blocking(move || {
             let lock_file = open_lock_file(&lock_path)?;
@@ -319,7 +333,7 @@ impl StateStore {
                 )))
             })?;
 
-            let state = read_state_from_disk(&state_path, &initial_approvals)?;
+            let state = read_state_from_disk(&state_path, &initial_approvals, checks_started_at)?;
             Ok::<_, crate::error::Error>(Loaded::new(state, &state_path).map_err(load_failed)?)
         })
         .await
@@ -436,6 +450,7 @@ fn startup_approval_observations(state: &mut AppState) -> Arc<InitialApprovals> 
 fn read_state_from_disk(
     state_path: &PathBuf,
     initial_approvals: &InitialApprovals,
+    checks_started_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<AppState> {
     if !state_path.exists() {
         return Ok(AppState::new());
@@ -448,6 +463,7 @@ fn read_state_from_disk(
         .map_err(|e| ConfigError::LoadFailed(format!("Failed to parse state file: {}", e)))?;
 
     state.backfill_base_branch();
+    state.require_checks_since(checks_started_at);
     for ((id, url), initial) in initial_approvals {
         if let Some(summary) = state.sessions.get_mut(id).and_then(|session| match url {
             Some(url) => session
@@ -509,6 +525,7 @@ impl Clone for StateStore {
             lock_path: self.lock_path.clone(),
             state: self.state.clone(),
             initial_approvals: self.initial_approvals.clone(),
+            checks_started_at: self.checks_started_at,
             last_mtime: self.last_mtime.clone(),
             visible: self.visible.clone(),
             generation: self.generation.clone(),

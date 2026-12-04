@@ -96,7 +96,15 @@ pub(crate) async fn review_output(
     command: tokio::process::Command,
     program: &str,
 ) -> std::io::Result<std::process::Output> {
-    match super::bounded::run_bounded(command, program, Duration::from_secs(30)).await? {
+    review_output_with_timeout(command, program, Duration::from_secs(30)).await
+}
+
+pub(super) async fn review_output_with_timeout(
+    command: tokio::process::Command,
+    program: &str,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    match super::bounded::run_bounded(command, program, timeout).await? {
         super::bounded::Bounded::Finished {
             status,
             stdout,

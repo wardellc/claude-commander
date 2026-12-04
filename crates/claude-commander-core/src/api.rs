@@ -1651,13 +1651,16 @@ impl CommanderService {
                             session.pr_labels = info.labels.clone();
                             session.pr_merged = info.merged();
                             session.review_decision = info.review_decision;
+                            session.record_pr_checks(info.checks_status, checked_at, decided_at);
                             session.pr_reviewers = info.reviewers.clone();
                             session.pr_base_branch = info.base_ref_name.clone();
                         }
                         PrCheckResult::NotFound => {
                             session.clear_review_metadata();
+                            session.record_pr_checks(None, checked_at, decided_at);
                         }
                         PrCheckResult::FetchFailed => {
+                            session.record_pr_checks(None, checked_at, decided_at);
                             if let Some(summary) = &mut session.approval_summary {
                                 summary.stale = true;
                             }
@@ -6438,6 +6441,7 @@ mod tests {
             is_draft: false,
             labels: vec![],
             review_decision: None,
+            checks_status: None,
             reviewers: vec![],
             base_ref_name: None,
             head_sha: Some("head".into()),
@@ -6961,6 +6965,175 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checks_predicate_uses_the_primary_linked_review() {
+        use crate::git::{ChecksStatus, PrCheckResult, hosting::gitlab::MergeRequestUrl};
+        let dir = tempfile::TempDir::new().unwrap();
+        let config: Config = toml::from_str(
+            "code_host_provider = 'gitlab'\n\
+             [[sections]]\nname = 'Ready to Merge'\npr_state = 'open'\nchecks_status = 'passing'",
+        )
+        .unwrap();
+        let svc = service_with_config(&dir, config);
+        let (_, sid) = seed_project_session(&svc).await;
+        let mut branch = approval_test_info();
+        branch.url = "https://gitlab.example.com/team/branch/-/merge_requests/42".into();
+        branch.created_at = Some(Utc::now() - chrono::Duration::minutes(1));
+        branch.checks_status = Some(ChecksStatus::Failing);
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(branch.clone()))])
+            .await
+            .unwrap();
+
+        let mut linked = branch;
+        linked.url = "https://gitlab.example.com/team/linked/-/merge_requests/42".into();
+        linked.created_at = Some(Utc::now());
+        linked.checks_status = Some(ChecksStatus::Pending);
+        let request = || MergeRequestUrl::parse(&linked.url).unwrap();
+        svc.persist_linked_merge_request(sid, request(), linked.clone(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(svc.store.read().await.sessions[&sid].current_section, None);
+        let (provider, epoch) = svc.review_provider_snapshot().await;
+        svc.apply_review_results(
+            provider,
+            epoch,
+            Utc::now(),
+            Vec::new(),
+            vec![(sid, linked.url.clone(), None)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.store.read().await.sessions[&sid]
+                .primary_linked_merge_request()
+                .unwrap()
+                .checks_status,
+            None
+        );
+
+        linked.checks_status = Some(ChecksStatus::Passing);
+        svc.persist_linked_merge_request(sid, request(), linked, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.store.read().await.sessions[&sid]
+                .current_section
+                .as_deref(),
+            Some("Ready to Merge")
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_pr_results_sets_and_clears_pr_checks_status() {
+        use crate::git::{ChecksStatus, PrCheckResult, PrInfo, PrState};
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (_pid, sid) = seed_project_session(&svc).await;
+        let found = |checks| {
+            PrCheckResult::Found(PrInfo {
+                created_at: None,
+                title: None,
+                number: 42,
+                url: "https://example/pr/42".to_string(),
+                state: PrState::Open,
+                is_draft: false,
+                labels: vec![],
+                review_decision: None,
+                checks_status: checks,
+                reviewers: vec![],
+                base_ref_name: None,
+                approval_summary: None,
+                head_sha: None,
+            })
+        };
+        let checks = |svc: &CommanderService| {
+            let store = svc.store().clone();
+            async move {
+                store
+                    .read()
+                    .await
+                    .get_session(&sid)
+                    .unwrap()
+                    .pr_checks_status
+            }
+        };
+
+        svc.apply_pr_results(vec![(sid, found(Some(ChecksStatus::Passing)))])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, Some(ChecksStatus::Passing));
+
+        svc.apply_pr_results(vec![(sid, found(Some(ChecksStatus::Failing)))])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, Some(ChecksStatus::Failing));
+
+        svc.apply_pr_results(vec![(sid, PrCheckResult::FetchFailed)])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, None);
+
+        svc.apply_pr_results(vec![(sid, found(None))])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, None);
+
+        svc.apply_pr_results(vec![(sid, found(Some(ChecksStatus::Pending)))])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, Some(ChecksStatus::Pending));
+
+        let (provider, epoch) = svc.review_provider_snapshot().await;
+        let older_poll_started_at = Utc::now();
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        let invalidated_at = Utc::now();
+        svc.apply_pr_results_at_epoch(
+            provider,
+            epoch,
+            invalidated_at,
+            vec![(sid, PrCheckResult::FetchFailed)],
+        )
+        .await
+        .unwrap();
+        svc.apply_pr_results_at_epoch(
+            provider,
+            epoch,
+            older_poll_started_at,
+            vec![(sid, found(Some(ChecksStatus::Passing)))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(checks(&svc).await, None);
+
+        svc.apply_pr_results(vec![(sid, found(Some(ChecksStatus::Passing)))])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, Some(ChecksStatus::Passing));
+        let restarted = service(&dir);
+        restarted.store().reload_if_changed().await.unwrap();
+        restarted
+            .store()
+            .mutate(move |state| {
+                state.get_session_mut(&sid).unwrap().title.push('!');
+            })
+            .await
+            .unwrap();
+        assert_eq!(checks(&restarted).await, Some(ChecksStatus::Passing));
+        let ready = toml::from_str("name = 'Ready'\nchecks_status = 'passing'").unwrap();
+        assert!(matches!(
+            crate::session::section::assign_section(
+                restarted.store().read().await.get_session(&sid).unwrap(),
+                &[ready],
+            ),
+            crate::session::section::SectionAssignment::InProgress
+        ));
+
+        svc.apply_pr_results(vec![(sid, PrCheckResult::NotFound)])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, None);
+    }
+
+    #[tokio::test]
     async fn apply_pr_results_sets_and_clears_pr_fields() {
         use crate::git::{PrCheckResult, PrInfo};
         let dir = tempfile::TempDir::new().unwrap();
@@ -6977,6 +7150,7 @@ mod tests {
             is_draft: false,
             labels: vec!["x".to_string()],
             review_decision: None,
+            checks_status: None,
             reviewers: vec![],
             base_ref_name: Some("main".to_string()),
             approval_summary: None,
@@ -7030,6 +7204,7 @@ mod tests {
             is_draft: false,
             labels: vec![],
             review_decision: None,
+            checks_status: None,
             reviewers: vec![],
             base_ref_name: Some("main".to_string()),
             approval_summary: None,
@@ -7099,6 +7274,7 @@ mod tests {
             is_draft: false,
             labels: vec![],
             review_decision: None,
+            checks_status: None,
             reviewers: vec![],
             base_ref_name: Some("main".to_string()),
             approval_summary: None,
@@ -7245,6 +7421,7 @@ mod tests {
                 is_draft: true,
                 labels: vec!["review".into()],
                 review_decision: Some(crate::git::ReviewDecision::Approved),
+                checks_status: Some(crate::git::ChecksStatus::Passing),
                 reviewers: vec!["alice".into()],
                 base_ref_name: Some("parent".into()),
                 approval_summary: Some(Box::new(approval_test_observation())),
@@ -7283,6 +7460,7 @@ mod tests {
         assert!(session.pr_labels.is_empty());
         assert!(!session.pr_merged);
         assert!(session.review_decision.is_none());
+        assert!(session.pr_checks_status.is_none());
         assert!(session.approval_summary.is_none());
         assert!(session.pr_reviewers.is_empty());
         assert!(session.pr_base_branch.is_none());
@@ -8504,6 +8682,7 @@ mod tests {
                 is_draft: false,
                 labels: Vec::new(),
                 review_decision: None,
+                checks_status: None,
                 reviewers: Vec::new(),
                 base_ref_name: Some("main".to_string()),
                 approval_summary: None,
@@ -8907,6 +9086,13 @@ fi
                         Some(number)
                     );
                     assert_eq!(state.get_session(&second_id).unwrap().pr_number, None);
+                    assert!(
+                        state
+                            .get_session(&first_id)
+                            .unwrap()
+                            .pr_checks_status
+                            .is_none()
+                    );
                     assert_eq!(
                         state
                             .get_session(&first_id)
@@ -8967,6 +9153,9 @@ if [ -f "$CC_TEST_PR_REFRESH_FAIL" ]; then exit 1; fi
 if [ "$1" = "api" ]; then
   printf '%s' '{"data":{"repository":{"pullRequest":{"headRefOid":"head","reviewDecision":"APPROVED","latestOpinionatedReviews":{"totalCount":1,"nodes":[{"author":{"login":"owner"},"state":"APPROVED"}]}}}}}'
 else
+  for arg in "$@"; do
+    case "$arg" in *statusCheckRollup*) printf '%s\n' 'GraphQL: Resource not accessible by personal access token' >&2; exit 1 ;; esac
+  done
   printf '%s' '[{"number":42,"title":"JIRA-123 review","url":"https://github.com/example/repo/pull/42","state":"OPEN","headRefOid":"head"}]'
 fi
 "#,
@@ -9076,6 +9265,7 @@ printf '[{"iid":84,"title":"JIRA-123 review","web_url":"https://gitlab.example/e
                         is_draft: false,
                         labels: vec![],
                         review_decision: None,
+                        checks_status: None,
                         reviewers: vec![],
                         base_ref_name: Some("main".to_string()),
                         approval_summary: None,

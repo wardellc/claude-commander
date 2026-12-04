@@ -136,8 +136,10 @@ impl AppState {
             session.pr_checked_at = (session.pr_url.is_some()
                 && session.branch_review_for_display().is_none())
             .then_some(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
+            session.pr_checks_observed_at = None;
             for request in session.linked_merge_requests.values_mut() {
                 request.checked_at = None;
+                request.checks_observed_at = None;
             }
         }
         serde_json::to_value(&visible)
@@ -253,6 +255,12 @@ impl AppState {
                     summary.stale = true;
                 }
             }
+        }
+    }
+
+    pub(crate) fn require_checks_since(&mut self, started_at: chrono::DateTime<chrono::Utc>) {
+        for session in self.sessions.values_mut() {
+            session.checks_started_at = Some(started_at);
         }
     }
 

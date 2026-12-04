@@ -212,16 +212,41 @@ pub async fn check_review_for_branch(
         return PrCheckResult::FetchFailed;
     };
     let mut result = parse_merge_request_list(&json, branch, branch_owned_since);
-    if let PrCheckResult::Found(info) = &mut result {
-        info.approval_summary = crate::git::approval::gitlab_approvals(
+    if let PrCheckResult::Found(info) = &mut result
+        && let Some(observation) = crate::git::approval::gitlab_review_observation(
             repo_path,
             info.number,
             info.head_sha.as_deref(),
         )
         .await
-        .map(Box::new);
+    {
+        apply_review_observation(info, observation);
     }
     result
+}
+
+fn apply_review_observation(
+    info: &mut PrInfo,
+    observation: crate::git::approval::GitlabReviewObservation,
+) {
+    if let Some(mut confirmed) = parse_merge_request(&observation.confirmation)
+        && confirmed.number == info.number
+    {
+        confirmed.url.clone_from(&info.url);
+        confirmed.checks_status = observation.checks;
+        *info = confirmed;
+    }
+    info.approval_summary = observation.approvals.map(Box::new);
+}
+
+pub(in crate::git) fn merge_request_pipeline_status(
+    value: &serde_json::Value,
+) -> Option<ChecksStatus> {
+    let pipeline = value.get("head_pipeline")?;
+    if !pipeline.is_null() && pipeline["sha"].as_str() != Some(value["sha"].as_str()?) {
+        return None;
+    }
+    Some(gitlab_pipeline_status(pipeline))
 }
 
 fn parse_merge_request_list(json: &str, branch: &str, owned_since: DateTime<Utc>) -> PrCheckResult {
@@ -299,6 +324,7 @@ fn parse_merge_request(value: &serde_json::Value) -> Option<PrInfo> {
             .filter_map(|label| label.as_str().map(str::to_owned))
             .collect(),
         review_decision: None,
+        checks_status: None,
         reviewers,
         base_ref_name: value["target_branch"].as_str().map(str::to_owned),
     })
@@ -713,6 +739,67 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn merge_request_list_entry_leaves_checks_unobserved() {
+        let json = r#"[{"iid":3,"source_branch":"feat","web_url":"u","state":"opened","labels":[],"reviewers":[],"target_branch":"main","head_pipeline":{"status":"success"}}]"#;
+        let result = parse_merge_request_list(json, "feat", Utc::now() - chrono::Duration::days(1));
+        assert_eq!(result.info().unwrap().checks_status, None);
+    }
+
+    #[test]
+    fn merge_request_pipeline_status_maps_every_pipeline_class() {
+        for (status, expected) in [
+            (None, ChecksStatus::None),
+            (Some("success"), ChecksStatus::Passing),
+            (Some("failed"), ChecksStatus::Failing),
+            (Some("running"), ChecksStatus::Pending),
+        ] {
+            let pipeline = status
+                .map(|value| format!(r#"{{"sha":"head","status":"{value}"}}"#))
+                .unwrap_or_else(|| "null".to_owned());
+            let json = format!(r#"{{"iid":7,"sha":"head","head_pipeline":{pipeline}}}"#);
+            assert_eq!(
+                merge_request_pipeline_status(&serde_json::from_str(&json).unwrap()),
+                Some(expected),
+                "status={status:?}"
+            );
+        }
+        assert_eq!(merge_request_pipeline_status(&serde_json::json!({})), None);
+        assert_eq!(
+            merge_request_pipeline_status(&serde_json::json!({
+                "sha": "new-head", "head_pipeline": {"sha": "old-head", "status": "success"}
+            })),
+            None,
+        );
+        assert_eq!(
+            merge_request_pipeline_status(&serde_json::json!({
+                "sha": "head", "head_pipeline": {"sha": "head", "status": "success"}
+            })),
+            Some(ChecksStatus::Passing),
+        );
+    }
+
+    #[test]
+    fn confirmed_pipeline_uses_the_confirmed_draft_state() {
+        let listed = serde_json::json!({
+            "iid": 7, "web_url": "https://example.com/team/repo/-/merge_requests/7",
+            "sha": "head", "state": "opened", "draft": false,
+        });
+        let mut info = parse_merge_request(&listed).unwrap();
+        let mut confirmation = listed;
+        confirmation["draft"] = serde_json::json!(true);
+        apply_review_observation(
+            &mut info,
+            crate::git::approval::GitlabReviewObservation {
+                approvals: None,
+                checks: Some(ChecksStatus::Passing),
+                confirmation,
+            },
+        );
+        assert!(info.is_draft);
+        assert_eq!(info.checks_status, Some(ChecksStatus::Passing));
     }
 
     #[test]

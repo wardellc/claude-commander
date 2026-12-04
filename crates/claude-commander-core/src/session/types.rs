@@ -183,6 +183,14 @@ pub struct WorktreeSession {
     /// GitHub `reviewDecision`; `None` for GitLab and when no decision data exists.
     #[serde(default)]
     pub review_decision: Option<crate::git::ReviewDecision>,
+    /// Aggregate checks/pipeline status of the hosted review; `None` until a
+    /// poll observes it and whenever there is no review.
+    #[serde(default)]
+    pub pr_checks_status: Option<crate::git::ChecksStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pr_checks_observed_at: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub(crate) checks_started_at: Option<DateTime<Utc>>,
     /// Reviewer usernames on the hosted review. Empty when absent or unassigned.
     #[serde(default)]
     pub pr_reviewers: Vec<String>,
@@ -296,6 +304,9 @@ impl WorktreeSession {
             pr_draft: false,
             pr_labels: Vec::new(),
             review_decision: None,
+            pr_checks_status: None,
+            pr_checks_observed_at: None,
+            checks_started_at: None,
             pr_reviewers: Vec::new(),
             approval_summary: None,
             pr_base_branch: None,
@@ -352,6 +363,9 @@ impl WorktreeSession {
             pr_draft: false,
             pr_labels: Vec::new(),
             review_decision: None,
+            pr_checks_status: None,
+            pr_checks_observed_at: None,
+            checks_started_at: None,
             pr_reviewers: Vec::new(),
             approval_summary: None,
             pr_base_branch: None,
@@ -430,21 +444,30 @@ impl WorktreeSession {
         self.pr_labels.clear();
         self.pr_merged = false;
         self.review_decision = None;
+        self.pr_checks_status = None;
         self.approval_summary = None;
         self.pr_reviewers.clear();
         self.pr_base_branch = None;
     }
 
     pub(crate) fn primary_linked_merge_request(&self) -> Option<&crate::git::PrInfo> {
+        self.primary_linked_review_entry()
+            .map(|request| &request.info)
+    }
+
+    pub(crate) fn primary_linked_review_entry(
+        &self,
+    ) -> Option<&crate::git::hosting::gitlab::LinkedMergeRequest> {
         let branch = self.branch_review_for_display();
         self.linked_merge_requests
             .values()
-            .map(|request| &request.info)
-            .filter(|request| Some(request.url.as_str()) != branch)
+            .filter(|request| Some(request.info.url.as_str()) != branch)
             .max_by_key(|request| {
+                let request = &request.info;
                 review_order(Some(request.state), request.created_at, &request.url)
             })
             .filter(|request| {
+                let request = &request.info;
                 branch.is_none_or(|url| {
                     review_order(Some(request.state), request.created_at, &request.url)
                         > review_order(
@@ -538,6 +561,21 @@ impl WorktreeSession {
     ) -> bool {
         self.pr_checked_at
             .is_none_or(|stored| stored <= checked_at || stored > now)
+    }
+
+    pub(crate) fn record_pr_checks(
+        &mut self,
+        status: Option<crate::git::ChecksStatus>,
+        checked_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) {
+        if self
+            .pr_checks_observed_at
+            .is_none_or(|saved| saved <= checked_at || saved > now)
+        {
+            self.pr_checks_status = status;
+            self.pr_checks_observed_at = Some(checked_at);
+        }
     }
 
     /// True when the session's PR is merged on GitHub. Honours the legacy
@@ -1051,6 +1089,37 @@ mod tests {
         let project: Project = serde_json::from_str(json).unwrap();
         assert_eq!(project.name, "r");
         assert_eq!(project.origin_url, None);
+    }
+
+    #[test]
+    fn session_deserialises_without_pr_checks_status() {
+        let mut session = WorktreeSession::new(
+            ProjectId::new(),
+            "t",
+            "b",
+            std::path::PathBuf::from("/w"),
+            "claude",
+        );
+        session.pr_checks_status = Some(crate::git::ChecksStatus::Passing);
+        let mut value = serde_json::to_value(&session).unwrap();
+        assert_eq!(value["pr_checks_status"], "passing");
+        value.as_object_mut().unwrap().remove("pr_checks_status");
+        let restored: WorktreeSession = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.pr_checks_status, None);
+    }
+
+    #[test]
+    fn clear_review_metadata_clears_pr_checks_status() {
+        let mut session = WorktreeSession::new(
+            ProjectId::new(),
+            "t",
+            "b",
+            std::path::PathBuf::from("/w"),
+            "claude",
+        );
+        session.pr_checks_status = Some(crate::git::ChecksStatus::Pending);
+        session.clear_review_metadata();
+        assert_eq!(session.pr_checks_status, None);
     }
 
     #[test]

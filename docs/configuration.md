@@ -996,6 +996,7 @@ All fields are optional; a section matches when **every declared field** matches
 | `has_pr` | `bool` | |
 | `has_label` | string (literal) or array (any-of) | |
 | `review_decision` | `"approved"` \| `"changes_requested"` \| `"review_required"` — scalar or array (any-of) | Mirrors GitHub's `reviewDecision`; GitLab leaves it unset in this release |
+| `checks_status` | `"passing"` \| `"failing"` \| `"pending"` \| `"none"` — scalar or array (any-of) | CI/pipeline status of the PR/MR. A session with no PR/MR, or whose status has not been observed yet, matches no `checks_status` predicate. See [Checks status](#checks-status) |
 | `has_reviewer` | `true` / `false`, a specific login, or an array of logins (any-of) | `true` excludes Copilot via case-insensitive `"copilot"` substring match; specific/array forms match literally |
 | `max_sessions` | positive integer | Advisory WIP limit. Section header shows `count/limit`, warning-coloured at the limit and error-coloured over it. Never blocks creation. |
 
@@ -1045,6 +1046,60 @@ If more than 100 GitHub opinionated reviews exist, the received count is also
 unknown rather than a truncated total. Counts are available to clients for a
 future display; existing section movement remains forward-only. Withdrawing an
 approval does not automatically move a session back from an Approved section.
+
+### Checks status
+
+The optional `checks_status` section predicate accepts a scalar or any-of array:
+`"passing"`, `"failing"`, `"pending"`, or `"none"`. It is refreshed on every PR/MR
+poll, together with the other PR fields.
+
+- **GitHub** derives it from the PR's status check rollup: `FAILURE` and legacy
+  status `ERROR` are `failing`. Unfinished checks and conclusions other than
+  success, neutral, or skipped are `pending` unless a failure is known. A list
+  of 100 or more checks is also `pending` if the result would otherwise be
+  `passing`, because the GitHub CLI may have truncated the list. No checks is
+  `none`.
+- **GitLab** derives it from the merge request's head pipeline: `success` and
+  `skipped` are `passing`, `failed` and `canceled` are `failing`, any other
+  status is `pending`, and no pipeline is `none`. If the pipeline reports a
+  different commit from the merge request head, the rule treats it as
+  unobserved. This includes merged-results pipelines on synthetic commits.
+
+`none` means the host reported no checks, which is different from the status not
+having been observed. In the second case, and for a session without a PR/MR, no
+`checks_status` predicate matches.
+
+After a restart or a failed refresh, the rule waits for a fresh observation.
+If GitHub denies access to its check rollup, other review metadata remains available.
+
+When a linked merge request drives section placement, the rule uses that merge
+request's pipeline and approval status.
+
+Combined with `approval_status`, this builds a merge-readiness board in process
+order:
+
+```toml
+[[sections]]
+name = "Waiting for Approval"
+pr_state = "open"
+is_draft = false
+approval_status = ["unapproved", "needs_approvals", "needs_code_owner"]
+
+[[sections]]
+name = "Ready to Merge"
+pr_state = "open"
+is_draft = false
+approval_status = "approved"
+checks_status = "passing"
+```
+
+Sections scan forward only, so for a session to advance, the predicates of
+consecutive sections must be mutually exclusive: "Waiting for Approval" stops
+matching once the PR/MR is approved, which is what lets "Ready to Merge" match.
+An approved PR/MR whose checks are still pending or failing matches neither
+section, so it stays wherever it already was. Because the scan never moves a
+session backwards, a session stays in "Ready to Merge" if approval is later lost
+or checks start failing; move it manually to put it back.
 
 ### Process order and forward-only
 

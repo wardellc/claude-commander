@@ -28,22 +28,28 @@ fn gitlab_approval_command(repo_path: &Path, number: u32, suffix: &str) -> Comma
     cmd
 }
 
-pub(super) async fn gitlab_approvals(
+pub(super) async fn gitlab_review_observation(
     repo_path: &Path,
     number: u32,
     head_sha: Option<&str>,
-) -> Option<ApprovalSummary> {
-    gitlab_approvals_from(
+) -> Option<GitlabReviewObservation> {
+    gitlab_review_observation_from(
         |suffix| gitlab_approval_command(repo_path, number, suffix),
         head_sha,
     )
     .await
 }
 
-pub(super) async fn gitlab_approvals_from(
+pub(super) struct GitlabReviewObservation {
+    pub approvals: Option<ApprovalSummary>,
+    pub checks: Option<super::ChecksStatus>,
+    pub confirmation: Value,
+}
+
+pub(super) async fn gitlab_review_observation_from(
     command: impl Fn(&str) -> Command,
     head_sha: Option<&str>,
-) -> Option<ApprovalSummary> {
+) -> Option<GitlabReviewObservation> {
     gitlab_from_commands(
         command("/approvals"),
         command("/approval_state"),
@@ -58,27 +64,30 @@ async fn gitlab_from_commands(
     details: Command,
     head: Command,
     expected_head: &str,
-) -> Option<ApprovalSummary> {
+) -> Option<GitlabReviewObservation> {
     let (summary, details) = tokio::join!(api_json(summary), api_json(details));
-    if summary.is_none() && details.is_none() {
-        return None;
-    }
     // Bracket the independent approval calls with the polling head and a fresh
     // MR read. A concurrent push makes this observation unusable for advancement.
     let confirmation = api_json(head).await?;
     if confirmation["sha"].as_str()? != expected_head {
         return None;
     }
-    if summary
-        .as_ref()
-        .and_then(|v| v["sha"].as_str())
-        .is_some_and(|sha| sha != expected_head)
+    let checks = super::hosting::gitlab::merge_request_pipeline_status(&confirmation);
+    if (summary.is_none() && details.is_none())
+        || summary
+            .as_ref()
+            .and_then(|v| v["sha"].as_str())
+            .is_some_and(|sha| sha != expected_head)
     {
-        return None;
+        return Some(GitlabReviewObservation {
+            approvals: None,
+            checks,
+            confirmation,
+        });
     }
     // GitLab doc/api/merge_requests.md, "Merge status": approval syncing is
     // unsettled; requested_changes identifies blocking reviewer feedback.
-    match confirmation["detailed_merge_status"].as_str() {
+    let approvals = match confirmation["detailed_merge_status"].as_str() {
         Some("approvals_syncing" | "preparing") => None,
         Some("requested_changes") => {
             let mut result =
@@ -92,7 +101,12 @@ async fn gitlab_from_commands(
             details.as_ref(),
             Some(expected_head),
         )),
-    }
+    };
+    Some(GitlabReviewObservation {
+        approvals,
+        checks,
+        confirmation,
+    })
 }
 
 pub(super) async fn api_json(cmd: Command) -> Option<Value> {
@@ -526,18 +540,39 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.status, ApprovalStatus::Approved);
-        assert!(result.rules.is_none());
+        assert_eq!(result.checks, None);
+        let approvals = result.approvals.unwrap();
+        assert_eq!(approvals.status, ApprovalStatus::Approved);
+        assert!(approvals.rules.is_none());
         assert!(
             gitlab_from_commands(
                 json_command(summary(2, true)),
                 json_command(json!({"rules":[]})),
-                json_command(json!({"sha":"new-head"})),
+                json_command(json!({"sha":"new-head","head_pipeline":{"status":"success"}})),
                 "head"
             )
             .await
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn gitlab_observes_pipeline_when_approval_endpoints_are_unavailable() {
+        let denied = || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exit 1"]);
+            cmd
+        };
+        let result = gitlab_from_commands(
+            denied(),
+            denied(),
+            json_command(json!({"sha":"head","head_pipeline":{"sha":"head","status":"running"}})),
+            "head",
+        )
+        .await
+        .unwrap();
+        assert!(result.approvals.is_none());
+        assert_eq!(result.checks, Some(crate::git::ChecksStatus::Pending));
     }
 
     #[tokio::test]
@@ -553,7 +588,12 @@ mod tests {
                 "head",
             )
             .await;
-            assert_eq!(result.map(|s| s.status), status);
+            assert_eq!(
+                result
+                    .and_then(|observation| observation.approvals)
+                    .map(|s| s.status),
+                status
+            );
         }
     }
 

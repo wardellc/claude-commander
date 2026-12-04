@@ -1298,11 +1298,10 @@ impl App {
             let pred_rows = predicate_rows(section);
             let is_pred_focused = sec.focus == SectionsFocus::Predicates;
 
-            for (i, (label, value)) in pred_rows.iter().enumerate() {
-                if i as u16 >= pred_area.height {
-                    break;
-                }
-                let y = pred_area.y + i as u16;
+            let visible = usize::from(pred_area.height);
+            let offset = list_scroll_offset(sec.pred_selected, visible);
+            for (i, (label, value)) in pred_rows.iter().enumerate().skip(offset).take(visible) {
+                let y = pred_area.y + (i - offset) as u16;
                 let is_selected = is_pred_focused && i == sec.pred_selected;
 
                 let style = if is_selected {
@@ -3566,6 +3565,7 @@ fn predicate_choice(index: usize, current: &str) -> Option<super::choice::Choice
             ],
             true,
         ),
+        8 => (&["passing", "failing", "pending", "none"], true),
         _ => return None,
     };
     let options = values
@@ -3698,6 +3698,24 @@ fn predicate_rows(
                 },
             ),
         ),
+        (
+            "checks_status".into(),
+            section.checks_status.as_ref().map_or_else(
+                || not_set.clone(),
+                |predicate| {
+                    use claude_commander_core::session::section::OneOrMany;
+                    let values = match predicate {
+                        OneOrMany::One(value) => vec![*value],
+                        OneOrMany::Any(values) => values.clone(),
+                    };
+                    values
+                        .iter()
+                        .map(|value| value.to_string().to_lowercase())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            ),
+        ),
     ]
 }
 
@@ -3825,6 +3843,18 @@ fn apply_predicate_edit(
                 _ => Some(OneOrMany::Any(parsed)),
             };
         }
+        // checks_status
+        8 => {
+            let parsed: Vec<claude_commander_core::git::ChecksStatus> = trimmed
+                .split(',')
+                .filter_map(|value| parse_checks_status(value.trim()))
+                .collect();
+            section.checks_status = match parsed.as_slice() {
+                [] => None,
+                [value] => Some(OneOrMany::One(*value)),
+                _ => Some(OneOrMany::Any(parsed)),
+            };
+        }
         _ => {}
     }
 }
@@ -3834,6 +3864,17 @@ fn parse_pr_state(s: &str) -> Option<claude_commander_core::git::PrState> {
         "open" => Some(claude_commander_core::git::PrState::Open),
         "merged" => Some(claude_commander_core::git::PrState::Merged),
         "closed" => Some(claude_commander_core::git::PrState::Closed),
+        _ => None,
+    }
+}
+
+fn parse_checks_status(s: &str) -> Option<claude_commander_core::git::ChecksStatus> {
+    use claude_commander_core::git::ChecksStatus;
+    match s.to_lowercase().as_str() {
+        "passing" => Some(ChecksStatus::Passing),
+        "failing" => Some(ChecksStatus::Failing),
+        "pending" => Some(ChecksStatus::Pending),
+        "none" => Some(ChecksStatus::None),
         _ => None,
     }
 }
@@ -4160,6 +4201,35 @@ fn code_host_options() -> Vec<PickerOption> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checks_predicate_editor_round_trips_and_can_clear() {
+        use super::*;
+        use claude_commander_core::git::ChecksStatus;
+        use claude_commander_core::session::section::OneOrMany;
+        let mut section = claude_commander_core::session::SectionConfig::default();
+        assert!(predicate_choice(8, "(not set)").is_some());
+        apply_predicate_edit(&mut section, 8, "passing");
+        assert!(matches!(
+            section.checks_status,
+            Some(OneOrMany::One(ChecksStatus::Passing))
+        ));
+        assert_eq!(
+            predicate_rows(&section)[8],
+            ("checks_status".into(), "passing".into())
+        );
+        apply_predicate_edit(&mut section, 8, "Passing, failing, bogus");
+        assert_eq!(
+            predicate_rows(&section)[8],
+            ("checks_status".into(), "passing, failing".into())
+        );
+        apply_predicate_edit(&mut section, 8, "");
+        assert!(section.checks_status.is_none());
+        assert_eq!(
+            predicate_rows(&section)[8],
+            ("checks_status".into(), "(not set)".into())
+        );
+    }
+
     #[test]
     fn approval_predicate_editor_round_trips_and_can_clear() {
         use super::*;
