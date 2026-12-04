@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeDelta};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use reqwest::header::{COOKIE, SET_COOKIE};
 use serde_json::{Value, json};
@@ -33,12 +33,18 @@ fn calendar_time(value: &str) -> Result<DateTime<Local>> {
     {
         return Ok(time.with_timezone(&Local));
     }
-    let local = NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .ok()
-        .and_then(|date| date.and_hms_opt(0, 0, 0))
-        .or_else(|| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M").ok())
-        .or_else(|| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok())
-        .ok_or_else(|| eyre!("Use a calendar date or an ISO date-time with an optional offset."))?;
+    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+        return date
+            .and_time(NaiveTime::MIN)
+            .and_local_timezone(Local)
+            .earliest()
+            .ok_or_else(|| {
+                eyre!("Local midnight does not exist on that date. Include a time and offset.")
+            });
+    }
+    let local = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f"))
+        .wrap_err("Use a calendar date or an ISO date-time with an optional offset.")?;
     local.and_local_timezone(Local).single().ok_or_else(|| {
         eyre!("The local wake time is ambiguous or does not exist. Include a time zone offset.")
     })
@@ -65,14 +71,16 @@ fn wake_time(args: &SnoozeArgs, now: DateTime<Local>) -> Result<DateTime<Local>>
 
 pub async fn run(args: &SnoozeArgs) -> Result<()> {
     let wake = wake_time(args, Local::now())?;
-    let port = std::env::var("CC_GUI_PORT")
-        .ok()
-        .filter(|port| !port.is_empty())
-        .unwrap_or_else(|| "43188".into())
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port > 0)
-        .ok_or_else(|| eyre!("CC_GUI_PORT must be a valid port number."))?;
+    let port = std::env::var("CC_GUI_PORT").unwrap_or_default();
+    let port = if port.trim().is_empty() {
+        "43188"
+    } else {
+        port.trim()
+    }
+    .parse::<u16>()
+    .ok()
+    .filter(|port| *port > 0)
+    .ok_or_else(|| eyre!("CC_GUI_PORT must be a valid port number."))?;
     let base = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::builder()
         .no_proxy()

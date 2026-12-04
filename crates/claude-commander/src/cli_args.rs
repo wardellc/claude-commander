@@ -13,7 +13,7 @@
 //! the finished markdown ([`cli_reference`]) and stays clap-free, so embedders
 //! of the library don't inherit a CLI parser they have no use for.
 
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(version)]
@@ -243,14 +243,10 @@ pub enum Commands {
 }
 
 #[derive(Args)]
+#[command(group(ArgGroup::new("wake").required(true).args(["duration", "until"])))]
 pub struct SnoozeArgs {
     /// Duration in minutes, hours, days, or weeks, such as 24h or 2d.
-    #[arg(
-        long = "for",
-        required_unless_present = "until",
-        conflicts_with = "until",
-        value_name = "DURATION"
-    )]
+    #[arg(long = "for", value_name = "DURATION")]
     pub duration: Option<String>,
     /// Wake date at local midnight, or an ISO date-time with an optional offset.
     #[arg(long)]
