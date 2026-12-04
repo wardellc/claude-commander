@@ -37,8 +37,11 @@ impl LinkedMergeRequest {
                 }
             }
             self.info = info;
-        } else if let Some(summary) = &mut self.info.approval_summary {
-            summary.stale = true;
+        } else {
+            self.info.checks_status = None;
+            if let Some(summary) = &mut self.info.approval_summary {
+                summary.stale = true;
+            }
         }
     }
 }

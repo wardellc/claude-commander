@@ -1659,6 +1659,7 @@ impl CommanderService {
                             session.clear_review_metadata();
                         }
                         PrCheckResult::FetchFailed => {
+                            session.pr_checks_status = None;
                             if let Some(summary) = &mut session.approval_summary {
                                 summary.stale = true;
                             }
@@ -6990,6 +6991,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(svc.store.read().await.sessions[&sid].current_section, None);
+        let (provider, epoch) = svc.review_provider_snapshot().await;
+        svc.apply_review_results(
+            provider,
+            epoch,
+            Utc::now(),
+            Vec::new(),
+            vec![(sid, linked.url.clone(), None)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.store.read().await.sessions[&sid]
+                .primary_linked_merge_request()
+                .unwrap()
+                .checks_status,
+            None
+        );
 
         linked.checks_status = Some(ChecksStatus::Passing);
         svc.persist_linked_merge_request(sid, request(), linked, Utc::now())
@@ -7051,7 +7069,7 @@ mod tests {
         svc.apply_pr_results(vec![(sid, PrCheckResult::FetchFailed)])
             .await
             .unwrap();
-        assert_eq!(checks(&svc).await, Some(ChecksStatus::Failing));
+        assert_eq!(checks(&svc).await, None);
 
         svc.apply_pr_results(vec![(sid, found(None))])
             .await

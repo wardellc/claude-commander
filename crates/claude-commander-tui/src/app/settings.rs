@@ -1298,11 +1298,10 @@ impl App {
             let pred_rows = predicate_rows(section);
             let is_pred_focused = sec.focus == SectionsFocus::Predicates;
 
-            for (i, (label, value)) in pred_rows.iter().enumerate() {
-                if i as u16 >= pred_area.height {
-                    break;
-                }
-                let y = pred_area.y + i as u16;
+            let visible = usize::from(pred_area.height);
+            let offset = list_scroll_offset(sec.pred_selected, visible);
+            for (i, (label, value)) in pred_rows.iter().enumerate().skip(offset).take(visible) {
+                let y = pred_area.y + (i - offset) as u16;
                 let is_selected = is_pred_focused && i == sec.pred_selected;
 
                 let style = if is_selected {
@@ -3566,6 +3565,7 @@ fn predicate_choice(index: usize, current: &str) -> Option<super::choice::Choice
             ],
             true,
         ),
+        8 => (&["passing", "failing", "pending", "none"], true),
         _ => return None,
     };
     let options = values
@@ -4207,6 +4207,7 @@ mod tests {
         use claude_commander_core::git::ChecksStatus;
         use claude_commander_core::session::section::OneOrMany;
         let mut section = claude_commander_core::session::SectionConfig::default();
+        assert!(predicate_choice(8, "(not set)").is_some());
         apply_predicate_edit(&mut section, 8, "passing");
         assert!(matches!(
             section.checks_status,

@@ -229,7 +229,13 @@ pub async fn check_review_for_branch(
 pub(in crate::git) fn merge_request_pipeline_status(
     value: &serde_json::Value,
 ) -> Option<ChecksStatus> {
-    Some(gitlab_pipeline_status(value.get("head_pipeline")?))
+    let pipeline = value.get("head_pipeline")?;
+    if let Some(sha) = pipeline["sha"].as_str()
+        && value["sha"].as_str() != Some(sha)
+    {
+        return None;
+    }
+    Some(gitlab_pipeline_status(pipeline))
 }
 
 fn parse_merge_request_list(json: &str, branch: &str, owned_since: DateTime<Utc>) -> PrCheckResult {
@@ -750,6 +756,18 @@ mod tests {
             );
         }
         assert_eq!(merge_request_pipeline_status(&serde_json::json!({})), None);
+        assert_eq!(
+            merge_request_pipeline_status(&serde_json::json!({
+                "sha": "new-head", "head_pipeline": {"sha": "old-head", "status": "success"}
+            })),
+            None,
+        );
+        assert_eq!(
+            merge_request_pipeline_status(&serde_json::json!({
+                "sha": "head", "head_pipeline": {"sha": "head", "status": "success"}
+            })),
+            Some(ChecksStatus::Passing),
+        );
     }
 
     #[test]

@@ -1053,13 +1053,17 @@ The optional `checks_status` section predicate accepts a scalar or any-of array:
 `"passing"`, `"failing"`, `"pending"`, or `"none"`. It is refreshed on every PR/MR
 poll, together with the other PR fields.
 
-- **GitHub** derives it from the PR's status check rollup: any `FAILURE` is
-  `failing`; otherwise any check that is unfinished or concluded in any other way
-  than success, neutral or skipped is `pending`; otherwise `passing`. No checks
-  at all is `none`.
+- **GitHub** derives it from the PR's status check rollup: `FAILURE` and legacy
+  status `ERROR` are `failing`. Unfinished checks and conclusions other than
+  success, neutral, or skipped are `pending` unless a failure is known. A list
+  of 100 or more checks is also `pending` if the result would otherwise be
+  `passing`, because the GitHub CLI may have truncated the list. No checks is
+  `none`.
 - **GitLab** derives it from the merge request's head pipeline: `success` and
   `skipped` are `passing`, `failed` and `canceled` are `failing`, any other
-  status is `pending`, and no pipeline is `none`.
+  status is `pending`, and no pipeline is `none`. If the pipeline reports a
+  different commit from the merge request head, the rule treats it as
+  unobserved. This includes merged-results pipelines on synthetic commits.
 
 `none` means the host reported no checks, which is different from the status not
 having been observed. In the second case, and for a session without a PR/MR, no

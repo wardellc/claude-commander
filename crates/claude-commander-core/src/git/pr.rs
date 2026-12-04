@@ -424,12 +424,20 @@ fn parse_pr_entry(v: &serde_json::Value) -> Option<PrInfo> {
         is_draft,
         labels,
         review_decision,
-        checks_status: v["statusCheckRollup"]
-            .is_array()
-            .then(|| parse_checks_rollup(&v["statusCheckRollup"])),
+        checks_status: parse_pr_list_checks(&v["statusCheckRollup"]),
         reviewers,
         base_ref_name,
     })
+}
+
+fn parse_pr_list_checks(rollup: &serde_json::Value) -> Option<ChecksStatus> {
+    let checks = rollup.as_array()?;
+    let status = parse_checks_rollup(rollup);
+    // gh exports only the first 100 checks, without the pagination flag.
+    if checks.len() >= 100 && status == ChecksStatus::Passing {
+        return Some(ChecksStatus::Pending);
+    }
+    Some(status)
 }
 
 /// Fetch enriched PR details for a specific PR number via `gh pr view`.
@@ -508,9 +516,9 @@ fn parse_enriched_pr_json(json: &str, pr_number: u32) -> Option<EnrichedPrInfo> 
 
 /// Derive aggregate checks status from the `statusCheckRollup` array.
 ///
-/// - Any `FAILURE` → `Failing`
-/// - Any `null` or `PENDING` (without failures) → `Pending`
-/// - All `SUCCESS` or `NEUTRAL` → `Passing`
+/// - Any `FAILURE` or legacy status `ERROR` → `Failing`
+/// - Any unfinished or unrecognized check without failures → `Pending`
+/// - All `SUCCESS`, `NEUTRAL`, or `SKIPPED` → `Passing`
 /// - Empty array → `None`
 fn parse_checks_rollup(value: &serde_json::Value) -> ChecksStatus {
     let Some(arr) = value.as_array() else {
@@ -522,8 +530,9 @@ fn parse_checks_rollup(value: &serde_json::Value) -> ChecksStatus {
 
     let mut has_pending = false;
     for check in arr {
-        match check["conclusion"].as_str() {
-            Some("FAILURE") => return ChecksStatus::Failing,
+        // GitHub puts CheckRun conclusions and StatusContext states in the same rollup.
+        match check["conclusion"].as_str().or(check["state"].as_str()) {
+            Some("FAILURE" | "ERROR") => return ChecksStatus::Failing,
             Some("SUCCESS") | Some("NEUTRAL") | Some("SKIPPED") => {}
             // null, "PENDING", or anything else → pending
             _ => has_pending = true,
@@ -849,11 +858,15 @@ mod tests {
     fn pr_list_entry_carries_the_checks_rollup() {
         for (rollup, expected) in [
             (
-                r#"[{"conclusion":"SUCCESS"},{"conclusion":"NEUTRAL"}]"#,
+                r#"[{"conclusion":"NEUTRAL"},{"state":"SUCCESS"}]"#,
                 ChecksStatus::Passing,
             ),
             (
                 r#"[{"conclusion":"SUCCESS"},{"conclusion":"FAILURE"}]"#,
+                ChecksStatus::Failing,
+            ),
+            (
+                r#"[{"conclusion":"SUCCESS"},{"state":"ERROR"}]"#,
                 ChecksStatus::Failing,
             ),
             (
@@ -872,6 +885,25 @@ mod tests {
                 "rollup={rollup}"
             );
         }
+    }
+
+    #[test]
+    fn pr_list_does_not_treat_a_potentially_truncated_rollup_as_passing() {
+        let mut checks = vec![serde_json::json!({"conclusion": "SUCCESS"}); 99];
+        assert_eq!(
+            parse_pr_list_checks(&serde_json::json!(checks)),
+            Some(ChecksStatus::Passing)
+        );
+        checks.push(serde_json::json!({"state": "SUCCESS"}));
+        assert_eq!(
+            parse_pr_list_checks(&serde_json::json!(checks)),
+            Some(ChecksStatus::Pending)
+        );
+        checks[0] = serde_json::json!({"state": "FAILURE"});
+        assert_eq!(
+            parse_pr_list_checks(&serde_json::json!(checks)),
+            Some(ChecksStatus::Failing)
+        );
     }
 
     #[test]
