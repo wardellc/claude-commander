@@ -120,12 +120,17 @@ impl MergeRequestUrl {
         }
         info.url = returned.url;
         if info.state == PrState::Open {
-            info.approval_summary = crate::git::approval::gitlab_approvals_from(
+            if let Some(observation) = crate::git::approval::gitlab_review_observation_from(
                 |suffix| self.command(suffix),
                 info.head_sha.as_deref(),
             )
             .await
-            .map(Box::new);
+            {
+                info.approval_summary = observation.approvals.map(Box::new);
+                info.checks_status = observation.checks;
+            }
+        } else {
+            info.checks_status = super::merge_request_pipeline_status(&value);
         }
         Some(info)
     }

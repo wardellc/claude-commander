@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use claude_commander_protocol::approval::ApprovalStatus;
 use serde::{Deserialize, Serialize};
 
-use crate::git::{PrState, ReviewDecision};
+use crate::git::{ChecksStatus, PrState, ReviewDecision};
 use crate::session::{SessionId, SessionNode, WorktreeSession};
 
 /// Declarative predicate matching a session to a section.
@@ -30,6 +30,8 @@ pub struct SectionConfig {
     pub review_decision: Option<DecisionPredicate>,
     #[serde(default)]
     pub approval_status: Option<OneOrMany<ApprovalStatus>>,
+    #[serde(default)]
+    pub checks_status: Option<OneOrMany<ChecksStatus>>,
     #[serde(default)]
     pub has_reviewer: Option<ReviewerPredicate>,
     /// Advisory WIP limit. When `Some(n)`, the section header shows
@@ -193,6 +195,7 @@ fn has_predicates(section: &SectionConfig) -> bool {
         || section.has_pr.is_some()
         || section.review_decision.is_some()
         || section.approval_status.is_some()
+        || section.checks_status.is_some()
         || section.has_reviewer.is_some()
 }
 
@@ -462,32 +465,40 @@ fn section_matches(
     linked: Option<&crate::git::PrInfo>,
     section: &SectionConfig,
 ) -> bool {
-    let (approval_summary, state, draft, labels, has_review, decision, reviewers) = match linked {
-        Some(review) => (
-            review.approval_summary.as_deref(),
-            Some(review.state),
-            review.is_draft,
-            review.labels.as_slice(),
-            true,
-            review.review_decision,
-            review.reviewers.as_slice(),
-        ),
-        None => (
-            session.approval_summary.as_ref(),
-            session.pr_state,
-            session.pr_draft,
-            session.pr_labels.as_slice(),
-            session.pr_number.is_some(),
-            session.review_decision,
-            session.pr_reviewers.as_slice(),
-        ),
-    };
+    let (approval_summary, state, draft, labels, has_review, decision, reviewers, checks) =
+        match linked {
+            Some(review) => (
+                review.approval_summary.as_deref(),
+                Some(review.state),
+                review.is_draft,
+                review.labels.as_slice(),
+                true,
+                review.review_decision,
+                review.reviewers.as_slice(),
+                review.checks_status,
+            ),
+            None => (
+                session.approval_summary.as_ref(),
+                session.pr_state,
+                session.pr_draft,
+                session.pr_labels.as_slice(),
+                session.pr_number.is_some(),
+                session.review_decision,
+                session.pr_reviewers.as_slice(),
+                session.pr_checks_status,
+            ),
+        };
     if let Some(predicate) = &section.approval_status {
         let status =
             approval_summary.map_or(ApprovalStatus::Unknown, |summary| summary.current_status());
         if !predicate.matches(Some(status)) {
             return false;
         }
+    }
+    if let Some(predicate) = &section.checks_status
+        && (!has_review || !predicate.matches(checks))
+    {
+        return false;
     }
     if let Some(state_pred) = &section.pr_state
         && !state_pred.matches(state)
@@ -591,6 +602,210 @@ mod tests {
             assign_section(&session, &[unknown]),
             SectionAssignment::Matched("Unknown".into())
         );
+    }
+
+    fn checks_sections() -> Vec<SectionConfig> {
+        toml::from_str::<crate::config::Config>(
+            "[[sections]]\nname='Waiting for Approval'\npr_state='open'\nis_draft=false\n\
+             approval_status=['unapproved','needs_approvals','needs_code_owner']\n\
+             [[sections]]\nname='Ready to Merge'\npr_state='open'\nis_draft=false\n\
+             approval_status='approved'\nchecks_status='passing'",
+        )
+        .unwrap()
+        .sections
+    }
+
+    fn approval_summary(
+        status: ApprovalStatus,
+    ) -> claude_commander_protocol::approval::ApprovalSummary {
+        claude_commander_protocol::approval::ApprovalSummary {
+            status,
+            requirements_satisfied: Some(status == ApprovalStatus::Approved),
+            approvals_received: Some(1),
+            approvals_required: Some(1),
+            approvals_remaining: Some(0),
+            rules: None,
+            observed_at: Utc::now(),
+            stale: false,
+            head_sha: Some("head".into()),
+        }
+    }
+
+    fn open_pr_session(approval: ApprovalStatus, checks: Option<ChecksStatus>) -> WorktreeSession {
+        let mut session = make_session();
+        session.pr_number = Some(1);
+        session.pr_state = Some(PrState::Open);
+        session.approval_summary = Some(approval_summary(approval));
+        session.pr_checks_status = checks;
+        session
+    }
+
+    #[test]
+    fn checks_status_condition_survives_config_round_trip() {
+        let scalar: SectionConfig =
+            toml::from_str("name = 'Ready'\nchecks_status = 'passing'").unwrap();
+        assert_eq!(
+            serde_json::to_value(scalar).unwrap()["checks_status"],
+            serde_json::json!("passing")
+        );
+        let array: SectionConfig =
+            toml::from_str("name = 'Settled'\nchecks_status = ['passing', 'failing']").unwrap();
+        assert_eq!(
+            serde_json::to_value(array).unwrap()["checks_status"],
+            serde_json::json!(["passing", "failing"])
+        );
+        for (raw, expected) in [
+            ("passing", ChecksStatus::Passing),
+            ("failing", ChecksStatus::Failing),
+            ("pending", ChecksStatus::Pending),
+            ("none", ChecksStatus::None),
+        ] {
+            let section: SectionConfig =
+                toml::from_str(&format!("name = 'S'\nchecks_status = '{raw}'")).unwrap();
+            assert!(matches!(
+                section.checks_status,
+                Some(OneOrMany::One(value)) if value == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn checks_status_predicate_matches_only_the_declared_status() {
+        let sections = vec![SectionConfig {
+            name: "Green".into(),
+            checks_status: Some(OneOrMany::One(ChecksStatus::Passing)),
+            ..Default::default()
+        }];
+        let mut session = make_session();
+        session.pr_number = Some(1);
+        for (status, matched) in [
+            (ChecksStatus::Passing, true),
+            (ChecksStatus::Pending, false),
+            (ChecksStatus::Failing, false),
+            (ChecksStatus::None, false),
+        ] {
+            session.pr_checks_status = Some(status);
+            assert_eq!(
+                assign_section(&session, &sections) == SectionAssignment::Matched("Green".into()),
+                matched,
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_status_predicate_never_matches_a_session_without_pr_info() {
+        let session = make_session();
+        for status in [
+            ChecksStatus::Passing,
+            ChecksStatus::Failing,
+            ChecksStatus::Pending,
+            ChecksStatus::None,
+        ] {
+            let sections = vec![SectionConfig {
+                name: "Any".into(),
+                checks_status: Some(OneOrMany::One(status)),
+                ..Default::default()
+            }];
+            assert_eq!(
+                assign_section(&session, &sections),
+                SectionAssignment::InProgress,
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_status_array_matches_any_of() {
+        let sections = vec![SectionConfig {
+            name: "Settled".into(),
+            checks_status: Some(OneOrMany::Any(vec![
+                ChecksStatus::Passing,
+                ChecksStatus::Failing,
+            ])),
+            ..Default::default()
+        }];
+        let mut session = make_session();
+        session.pr_number = Some(1);
+        session.pr_checks_status = Some(ChecksStatus::Failing);
+        assert_eq!(
+            assign_section(&session, &sections),
+            SectionAssignment::Matched("Settled".into())
+        );
+        session.pr_checks_status = Some(ChecksStatus::Pending);
+        assert_eq!(
+            assign_section(&session, &sections),
+            SectionAssignment::InProgress
+        );
+    }
+
+    #[test]
+    fn checks_status_alone_makes_a_section_auto_matchable() {
+        let section = SectionConfig {
+            name: "Green".into(),
+            checks_status: Some(OneOrMany::One(ChecksStatus::Passing)),
+            ..Default::default()
+        };
+        assert!(has_predicates(&section));
+    }
+
+    #[test]
+    fn session_advances_to_ready_to_merge_only_when_approved_and_checks_pass() {
+        let sections = checks_sections();
+        let mut session =
+            open_pr_session(ApprovalStatus::NeedsApprovals, Some(ChecksStatus::Passing));
+        apply_assignment(&mut session, &sections, Utc::now());
+        assert_eq!(
+            session.current_section.as_deref(),
+            Some("Waiting for Approval")
+        );
+
+        session.approval_summary = Some(approval_summary(ApprovalStatus::Approved));
+        session.pr_checks_status = Some(ChecksStatus::Passing);
+        apply_assignment(&mut session, &sections, Utc::now());
+        assert_eq!(session.current_section.as_deref(), Some("Ready to Merge"));
+    }
+
+    #[test]
+    fn approved_session_with_unfinished_checks_stays_where_it_was() {
+        let sections = checks_sections();
+        for checks in [
+            Some(ChecksStatus::Pending),
+            Some(ChecksStatus::Failing),
+            Some(ChecksStatus::None),
+            None,
+        ] {
+            let mut waiting = open_pr_session(ApprovalStatus::NeedsApprovals, checks);
+            apply_assignment(&mut waiting, &sections, Utc::now());
+            assert_eq!(
+                waiting.current_section.as_deref(),
+                Some("Waiting for Approval")
+            );
+            waiting.approval_summary = Some(approval_summary(ApprovalStatus::Approved));
+            apply_assignment(&mut waiting, &sections, Utc::now());
+            assert_eq!(
+                waiting.current_section.as_deref(),
+                Some("Waiting for Approval"),
+                "waiting, checks={checks:?}"
+            );
+
+            let mut fresh = open_pr_session(ApprovalStatus::Approved, checks);
+            apply_assignment(&mut fresh, &sections, Utc::now());
+            assert_eq!(fresh.current_section, None, "fresh, checks={checks:?}");
+        }
+    }
+
+    #[test]
+    fn ready_to_merge_is_kept_when_approval_is_later_lost() {
+        let sections = checks_sections();
+        let mut session = open_pr_session(ApprovalStatus::Approved, Some(ChecksStatus::Passing));
+        apply_assignment(&mut session, &sections, Utc::now());
+        assert_eq!(session.current_section.as_deref(), Some("Ready to Merge"));
+
+        session.approval_summary = Some(approval_summary(ApprovalStatus::NeedsApprovals));
+        session.pr_checks_status = Some(ChecksStatus::Failing);
+        apply_assignment(&mut session, &sections, Utc::now());
+        assert_eq!(session.current_section.as_deref(), Some("Ready to Merge"));
     }
 
     fn make_session() -> WorktreeSession {

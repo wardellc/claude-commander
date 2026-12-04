@@ -8,12 +8,15 @@ use crate::git::gh_command;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 // PR state + review decision are network wire enums; they live in the shared
 // `claude-commander-protocol` crate and are re-exported here so the PR logic
 // below and `crate::git::{PrState, ReviewDecision}` paths keep working.
 pub use claude_commander_protocol::pr::{PrState, ReviewDecision};
+
+const PR_LIST_JSON_FIELDS: &str = "number,title,url,state,isDraft,labels,baseRefName,headRefOid,reviewDecision,statusCheckRollup,reviewRequests,latestReviews,createdAt,closedAt,mergedAt";
 
 /// PR metadata returned by `gh pr list` for the session list view.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -30,6 +33,10 @@ pub struct PrInfo {
     /// GitHub-derived review decision; `None` when no decision has been
     /// formed (e.g. no reviews requested) or the field is absent.
     pub review_decision: Option<ReviewDecision>,
+    /// Aggregate checks/pipeline status; `None` when the poll did not observe
+    /// it, which is distinct from [`ChecksStatus::None`] (no checks configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_status: Option<ChecksStatus>,
     /// Reviewer logins (users only) — union of requested reviewers and
     /// authors of any submitted review. Deduplicated, sorted.
     pub reviewers: Vec<String>,
@@ -119,7 +126,8 @@ pub struct PrLabel {
 }
 
 /// Aggregate CI/checks status derived from `statusCheckRollup`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChecksStatus {
     Passing,
     Failing,
@@ -214,7 +222,8 @@ pub async fn check_pr_for_branch(
     branch_owned_since: DateTime<Utc>,
 ) -> PrCheckResult {
     let mut command = gh_command();
-    command.args([
+    command
+        .args([
             "pr",
             "list",
             "--head",
@@ -222,7 +231,7 @@ pub async fn check_pr_for_branch(
             "--state",
             "all",
             "--json",
-            "number,title,url,state,isDraft,labels,baseRefName,headRefOid,reviewDecision,reviewRequests,latestReviews,createdAt,closedAt,mergedAt",
+            PR_LIST_JSON_FIELDS,
             "--limit",
             "5",
         ])
@@ -415,6 +424,9 @@ fn parse_pr_entry(v: &serde_json::Value) -> Option<PrInfo> {
         is_draft,
         labels,
         review_decision,
+        checks_status: v["statusCheckRollup"]
+            .is_array()
+            .then(|| parse_checks_rollup(&v["statusCheckRollup"])),
         reviewers,
         base_ref_name,
     })
@@ -830,6 +842,60 @@ mod tests {
             let result = parse_pr_list_json(&json, owned_since());
             let info = result.info().expect("parses");
             assert_eq!(info.review_decision, expected, "for raw={raw}");
+        }
+    }
+
+    #[test]
+    fn pr_list_entry_carries_the_checks_rollup() {
+        for (rollup, expected) in [
+            (
+                r#"[{"conclusion":"SUCCESS"},{"conclusion":"NEUTRAL"}]"#,
+                ChecksStatus::Passing,
+            ),
+            (
+                r#"[{"conclusion":"SUCCESS"},{"conclusion":"FAILURE"}]"#,
+                ChecksStatus::Failing,
+            ),
+            (
+                r#"[{"conclusion":"SUCCESS"},{"conclusion":null}]"#,
+                ChecksStatus::Pending,
+            ),
+            ("[]", ChecksStatus::None),
+        ] {
+            let v: serde_json::Value = serde_json::from_str(&format!(
+                r#"{{"number":1,"url":"u","state":"OPEN","statusCheckRollup":{rollup}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                parse_pr_entry(&v).unwrap().checks_status,
+                Some(expected),
+                "rollup={rollup}"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_list_requests_the_checks_rollup() {
+        assert!(
+            PR_LIST_JSON_FIELDS
+                .split(',')
+                .any(|f| f == "statusCheckRollup")
+        );
+    }
+
+    #[test]
+    fn checks_status_serialises_as_snake_case() {
+        for (status, raw) in [
+            (ChecksStatus::Passing, "passing"),
+            (ChecksStatus::Failing, "failing"),
+            (ChecksStatus::Pending, "pending"),
+            (ChecksStatus::None, "none"),
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), raw);
+            assert_eq!(
+                serde_json::from_value::<ChecksStatus>(serde_json::json!(raw)).unwrap(),
+                status
+            );
         }
     }
 

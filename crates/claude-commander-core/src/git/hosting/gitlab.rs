@@ -212,16 +212,24 @@ pub async fn check_review_for_branch(
         return PrCheckResult::FetchFailed;
     };
     let mut result = parse_merge_request_list(&json, branch, branch_owned_since);
-    if let PrCheckResult::Found(info) = &mut result {
-        info.approval_summary = crate::git::approval::gitlab_approvals(
+    if let PrCheckResult::Found(info) = &mut result
+        && let Some(observation) = crate::git::approval::gitlab_review_observation(
             repo_path,
             info.number,
             info.head_sha.as_deref(),
         )
         .await
-        .map(Box::new);
+    {
+        info.approval_summary = observation.approvals.map(Box::new);
+        info.checks_status = observation.checks;
     }
     result
+}
+
+pub(in crate::git) fn merge_request_pipeline_status(
+    value: &serde_json::Value,
+) -> Option<ChecksStatus> {
+    Some(gitlab_pipeline_status(value.get("head_pipeline")?))
 }
 
 fn parse_merge_request_list(json: &str, branch: &str, owned_since: DateTime<Utc>) -> PrCheckResult {
@@ -299,6 +307,7 @@ fn parse_merge_request(value: &serde_json::Value) -> Option<PrInfo> {
             .filter_map(|label| label.as_str().map(str::to_owned))
             .collect(),
         review_decision: None,
+        checks_status: None,
         reviewers,
         base_ref_name: value["target_branch"].as_str().map(str::to_owned),
     })
@@ -713,6 +722,34 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn merge_request_list_entry_leaves_checks_unobserved() {
+        let json = r#"[{"iid":3,"source_branch":"feat","web_url":"u","state":"opened","labels":[],"reviewers":[],"target_branch":"main","head_pipeline":{"status":"success"}}]"#;
+        let result = parse_merge_request_list(json, "feat", Utc::now() - chrono::Duration::days(1));
+        assert_eq!(result.info().unwrap().checks_status, None);
+    }
+
+    #[test]
+    fn merge_request_pipeline_status_maps_every_pipeline_class() {
+        for (status, expected) in [
+            (None, ChecksStatus::None),
+            (Some("success"), ChecksStatus::Passing),
+            (Some("failed"), ChecksStatus::Failing),
+            (Some("running"), ChecksStatus::Pending),
+        ] {
+            let pipeline = status
+                .map(|value| format!(r#"{{"status":"{value}"}}"#))
+                .unwrap_or_else(|| "null".to_owned());
+            let json = format!(r#"{{"iid":7,"head_pipeline":{pipeline}}}"#);
+            assert_eq!(
+                merge_request_pipeline_status(&serde_json::from_str(&json).unwrap()),
+                Some(expected),
+                "status={status:?}"
+            );
+        }
+        assert_eq!(merge_request_pipeline_status(&serde_json::json!({})), None);
     }
 
     #[test]

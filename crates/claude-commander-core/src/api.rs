@@ -1651,6 +1651,7 @@ impl CommanderService {
                             session.pr_labels = info.labels.clone();
                             session.pr_merged = info.merged();
                             session.review_decision = info.review_decision;
+                            session.pr_checks_status = info.checks_status;
                             session.pr_reviewers = info.reviewers.clone();
                             session.pr_base_branch = info.base_ref_name.clone();
                         }
@@ -6438,6 +6439,7 @@ mod tests {
             is_draft: false,
             labels: vec![],
             review_decision: None,
+            checks_status: None,
             reviewers: vec![],
             base_ref_name: None,
             head_sha: Some("head".into()),
@@ -6961,6 +6963,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checks_predicate_uses_the_primary_linked_review() {
+        use crate::git::{ChecksStatus, PrCheckResult, hosting::gitlab::MergeRequestUrl};
+        let dir = tempfile::TempDir::new().unwrap();
+        let config: Config = toml::from_str(
+            "code_host_provider = 'gitlab'\n\
+             [[sections]]\nname = 'Ready to Merge'\npr_state = 'open'\nchecks_status = 'passing'",
+        )
+        .unwrap();
+        let svc = service_with_config(&dir, config);
+        let (_, sid) = seed_project_session(&svc).await;
+        let mut branch = approval_test_info();
+        branch.url = "https://gitlab.example.com/team/branch/-/merge_requests/42".into();
+        branch.created_at = Some(Utc::now() - chrono::Duration::minutes(1));
+        branch.checks_status = Some(ChecksStatus::Failing);
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(branch.clone()))])
+            .await
+            .unwrap();
+
+        let mut linked = branch;
+        linked.url = "https://gitlab.example.com/team/linked/-/merge_requests/42".into();
+        linked.created_at = Some(Utc::now());
+        linked.checks_status = Some(ChecksStatus::Pending);
+        let request = || MergeRequestUrl::parse(&linked.url).unwrap();
+        svc.persist_linked_merge_request(sid, request(), linked.clone(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(svc.store.read().await.sessions[&sid].current_section, None);
+
+        linked.checks_status = Some(ChecksStatus::Passing);
+        svc.persist_linked_merge_request(sid, request(), linked, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.store.read().await.sessions[&sid]
+                .current_section
+                .as_deref(),
+            Some("Ready to Merge")
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_pr_results_sets_and_clears_pr_checks_status() {
+        use crate::git::{ChecksStatus, PrCheckResult, PrInfo, PrState};
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (_pid, sid) = seed_project_session(&svc).await;
+        let found = |checks| {
+            PrCheckResult::Found(PrInfo {
+                created_at: None,
+                title: None,
+                number: 42,
+                url: "https://example/pr/42".to_string(),
+                state: PrState::Open,
+                is_draft: false,
+                labels: vec![],
+                review_decision: None,
+                checks_status: checks,
+                reviewers: vec![],
+                base_ref_name: None,
+                approval_summary: None,
+                head_sha: None,
+            })
+        };
+        let checks = |svc: &CommanderService| {
+            let store = svc.store().clone();
+            async move {
+                store
+                    .read()
+                    .await
+                    .get_session(&sid)
+                    .unwrap()
+                    .pr_checks_status
+            }
+        };
+
+        svc.apply_pr_results(vec![(sid, found(Some(ChecksStatus::Passing)))])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, Some(ChecksStatus::Passing));
+
+        svc.apply_pr_results(vec![(sid, found(Some(ChecksStatus::Failing)))])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, Some(ChecksStatus::Failing));
+
+        svc.apply_pr_results(vec![(sid, PrCheckResult::FetchFailed)])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, Some(ChecksStatus::Failing));
+
+        svc.apply_pr_results(vec![(sid, found(None))])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, None);
+
+        svc.apply_pr_results(vec![(sid, found(Some(ChecksStatus::Pending)))])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, Some(ChecksStatus::Pending));
+
+        svc.apply_pr_results(vec![(sid, PrCheckResult::NotFound)])
+            .await
+            .unwrap();
+        assert_eq!(checks(&svc).await, None);
+    }
+
+    #[tokio::test]
     async fn apply_pr_results_sets_and_clears_pr_fields() {
         use crate::git::{PrCheckResult, PrInfo};
         let dir = tempfile::TempDir::new().unwrap();
@@ -6977,6 +7086,7 @@ mod tests {
             is_draft: false,
             labels: vec!["x".to_string()],
             review_decision: None,
+            checks_status: None,
             reviewers: vec![],
             base_ref_name: Some("main".to_string()),
             approval_summary: None,
@@ -7030,6 +7140,7 @@ mod tests {
             is_draft: false,
             labels: vec![],
             review_decision: None,
+            checks_status: None,
             reviewers: vec![],
             base_ref_name: Some("main".to_string()),
             approval_summary: None,
@@ -7099,6 +7210,7 @@ mod tests {
             is_draft: false,
             labels: vec![],
             review_decision: None,
+            checks_status: None,
             reviewers: vec![],
             base_ref_name: Some("main".to_string()),
             approval_summary: None,
@@ -7245,6 +7357,7 @@ mod tests {
                 is_draft: true,
                 labels: vec!["review".into()],
                 review_decision: Some(crate::git::ReviewDecision::Approved),
+                checks_status: Some(crate::git::ChecksStatus::Passing),
                 reviewers: vec!["alice".into()],
                 base_ref_name: Some("parent".into()),
                 approval_summary: Some(Box::new(approval_test_observation())),
@@ -7283,6 +7396,7 @@ mod tests {
         assert!(session.pr_labels.is_empty());
         assert!(!session.pr_merged);
         assert!(session.review_decision.is_none());
+        assert!(session.pr_checks_status.is_none());
         assert!(session.approval_summary.is_none());
         assert!(session.pr_reviewers.is_empty());
         assert!(session.pr_base_branch.is_none());
@@ -8504,6 +8618,7 @@ mod tests {
                 is_draft: false,
                 labels: Vec::new(),
                 review_decision: None,
+                checks_status: None,
                 reviewers: Vec::new(),
                 base_ref_name: Some("main".to_string()),
                 approval_summary: None,
@@ -9076,6 +9191,7 @@ printf '[{"iid":84,"title":"JIRA-123 review","web_url":"https://gitlab.example/e
                         is_draft: false,
                         labels: vec![],
                         review_decision: None,
+                        checks_status: None,
                         reviewers: vec![],
                         base_ref_name: Some("main".to_string()),
                         approval_summary: None,
