@@ -23,6 +23,17 @@ use crate::pr::{PrState, ReviewDecision};
 use crate::session::{AgentState, ProjectId, SessionId, SessionStatus};
 use crate::workspace::{StartupWorkspace, WorkspaceDef};
 
+/// A merge request shown in a session, ordered with the active request first.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMergeRequest {
+    pub pr_url: String,
+    pub pr_number: u32,
+    pub pr_title: Option<String>,
+    pub pr_state: PrState,
+    pub pr_draft: bool,
+    pub approval_summary: Option<crate::approval::ApprovalSummary>,
+}
+
 /// A session as returned by the list/find/detail endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -66,8 +77,7 @@ pub struct SessionInfo {
     /// Branch the PR targets, per GitHub — source of truth for stack grouping.
     #[serde(default)]
     pub pr_base_branch: Option<String>,
-    /// Legacy merged flag; prefer `pr_state == Merged`. Kept for tree builders
-    /// that read it directly.
+    /// Whether the branch review is merged and no explicitly linked request remains open.
     #[serde(default)]
     pub pr_merged: bool,
     /// Cached section name the session currently sits in (`None` = catch-all).

@@ -609,6 +609,9 @@ impl RemoteClient {
     pub async fn delete_session(&self, id: SessionId) -> ClientResult<()> {
         self.delete_ok(self.session_url(id, &[])).await
     }
+    pub async fn delete_merged_session(&self, id: SessionId) -> ClientResult<()> {
+        self.delete_ok(self.session_url(id, &["merged"])).await
+    }
 
     pub async fn edit_session(
         &self,

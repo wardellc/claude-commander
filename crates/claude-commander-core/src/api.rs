@@ -1,5 +1,7 @@
 //! Commander API — unified service layer for CLI and TUI consumers.
 
+mod merge_requests;
+
 use crate::git::git_command;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -1585,6 +1587,18 @@ impl CommanderService {
         checked_at: DateTime<Utc>,
         results: Vec<(SessionId, PrCheckResult)>,
     ) -> Result<bool> {
+        self.apply_review_results(provider, epoch, checked_at, results, Vec::new())
+            .await
+    }
+
+    async fn apply_review_results(
+        &self,
+        provider: CodeHostProvider,
+        epoch: u64,
+        checked_at: DateTime<Utc>,
+        results: Vec<(SessionId, PrCheckResult)>,
+        linked: Vec<merge_requests::LinkedReviewResult>,
+    ) -> Result<bool> {
         let _guard = self.review_provider_lock.lock().await;
         if self.config_store.read().code_host_provider != provider
             || self
@@ -1599,6 +1613,13 @@ impl CommanderService {
         let now = chrono::Utc::now();
         self.store
             .mutate(move |state| {
+                let previous_reviews = state
+                    .sessions
+                    .values()
+                    .filter_map(|session| {
+                        Some((session.id, session.primary_review_url()?.to_owned()))
+                    })
+                    .collect::<HashMap<_, _>>();
                 // Read under the store's lock, so every stamp already stored
                 // (by any process) was taken before it: one beyond this bound
                 // can only come from a clock that ran ahead.
@@ -1624,6 +1645,7 @@ impl CommanderService {
                             session.pr_number = Some(info.number);
                             session.pr_url = Some(info.url.clone());
                             session.pr_title = info.title.clone();
+                            session.pr_created_at = info.created_at;
                             session.pr_state = Some(info.state);
                             session.pr_draft = info.is_draft;
                             session.pr_labels = info.labels.clone();
@@ -1642,8 +1664,21 @@ impl CommanderService {
                         }
                     }
                 }
+                for (id, url, info) in linked {
+                    if let Some(request) = state
+                        .get_session_mut(&id)
+                        .and_then(|session| session.linked_merge_requests.get_mut(&url))
+                    {
+                        request.update(info, checked_at);
+                    }
+                }
                 for session in state.sessions.values_mut() {
-                    crate::session::apply_assignment(session, &sections, now);
+                    merge_requests::assign_review_section(
+                        session,
+                        &sections,
+                        now,
+                        previous_reviews.get(&session.id).map(String::as_str),
+                    );
                 }
             })
             .await?;
@@ -1739,9 +1774,17 @@ impl CommanderService {
     }
 
     pub async fn delete_session(&self, id: &SessionId) -> Result<()> {
+        self.delete_session_checked(id, false).await
+    }
+
+    pub async fn delete_merged_session(&self, id: &SessionId) -> Result<()> {
+        self.delete_session_checked(id, true).await
+    }
+
+    async fn delete_session_checked(&self, id: &SessionId, only_merged: bool) -> Result<()> {
         self.telemetry.feature("session.delete");
         let _guard = self.review_provider_lock.lock().await;
-        let plan = self.manager.prepare_delete_session(id).await?;
+        let plan = self.manager.prepare_delete_session(id, only_merged).await?;
         drop(_guard);
         self.manager.finish_delete_session(plan).await;
         // Best-effort: the session is already gone, so a leftover marks file
@@ -2922,6 +2965,14 @@ impl CommanderService {
     /// Refresh and persist PR/MR metadata before returning, without a background loop.
     /// `None` refreshes all eligible sessions; `Some` restricts the host query to one.
     pub async fn refresh_pr_status(&self, session: Option<&SessionId>) -> Result<usize> {
+        self.refresh_reviews(session, true).await
+    }
+
+    async fn refresh_reviews(
+        &self,
+        session: Option<&SessionId>,
+        include_linked: bool,
+    ) -> Result<usize> {
         // Distinct from the TUI's `pr.refresh_status`, which only wakes the
         // background loop (`request_pr_refresh`) rather than calling this.
         self.telemetry.feature("pr.refresh_sync");
@@ -2929,17 +2980,26 @@ impl CommanderService {
             self.ensure_session_exists(id).await?;
         }
         self.reconcile_session_branches().await?;
-        self.fetch_pr_status(session).await
+        self.fetch_pr_status(session, include_linked).await
     }
 
-    async fn fetch_pr_status(&self, session: Option<&SessionId>) -> Result<usize> {
+    async fn fetch_pr_status(
+        &self,
+        session: Option<&SessionId>,
+        include_linked: bool,
+    ) -> Result<usize> {
         // Stamp the check as it starts, before any host query: whichever of two
         // overlapping checks started later saw the fresher host state, so it
         // must win however the two finish (see `apply_pr_results_at_epoch`).
         let checked_at = Utc::now();
         let (provider, epoch) = self.review_provider_snapshot().await;
         let targets = self.pr_refresh_targets(session).await?;
-        if targets.is_empty() {
+        let linked = if include_linked {
+            self.linked_review_targets(session).await
+        } else {
+            Vec::new()
+        };
+        if targets.is_empty() && linked.is_empty() {
             return Ok(0);
         }
         if !self.code_host_cli_available(provider).await {
@@ -2947,32 +3007,34 @@ impl CommanderService {
                 .iter()
                 .map(|(id, ..)| (*id, PrCheckResult::FetchFailed))
                 .collect();
-            self.apply_pr_results_at_epoch(provider, epoch, checked_at, failed)
+            let linked = merge_requests::poll_linked_reviews(linked).await;
+            self.apply_review_results(provider, epoch, checked_at, failed, linked)
                 .await?;
             return Err(crate::error::GitError::CodeHostCliUnavailable { provider }.into());
         }
-        let results: Vec<(SessionId, PrCheckResult)> =
-            futures::stream::iter(targets.into_iter().map(
-                |(id, branch, repo_path, created_at)| async move {
-                    (
-                        id,
-                        crate::git::hosting::check_review_for_branch(
-                            provider, &repo_path, &branch, created_at,
-                        )
-                        .await,
+        let branch_checks = futures::stream::iter(targets.into_iter().map(
+            |(id, branch, repo_path, created_at)| async move {
+                (
+                    id,
+                    crate::git::hosting::check_review_for_branch(
+                        provider, &repo_path, &branch, created_at,
                     )
-                },
-            ))
-            .buffer_unordered(PR_FANOUT_CONCURRENCY)
-            .collect()
-            .await;
+                    .await,
+                )
+            },
+        ))
+        .buffer_unordered(PR_FANOUT_CONCURRENCY)
+        .collect::<Vec<_>>();
+        let (results, linked) =
+            tokio::join!(branch_checks, merge_requests::poll_linked_reviews(linked));
         let failed = results
             .iter()
             .filter(|(_, result)| matches!(result, PrCheckResult::FetchFailed))
             .count();
+        let failed_linked = linked.iter().filter(|(_, _, info)| info.is_none()).count();
         let count = results.len();
         if !self
-            .apply_pr_results_at_epoch(provider, epoch, checked_at, results)
+            .apply_review_results(provider, epoch, checked_at, results, linked)
             .await?
         {
             return Err(crate::error::GitError::OperationFailed(
@@ -2980,9 +3042,9 @@ impl CommanderService {
             )
             .into());
         }
-        if failed > 0 {
+        if failed > 0 || failed_linked > 0 {
             return Err(crate::error::GitError::OperationFailed(format!(
-                "PR/MR metadata refresh failed for {failed} of {count} sessions; check code-host CLI authentication and connectivity",
+                "PR/MR metadata refresh failed for {failed} of {count} branch checks and {failed_linked} explicitly linked requests; check code-host CLI authentication and connectivity",
             )).into());
         }
         Ok(count)
@@ -3251,7 +3313,7 @@ impl CommanderService {
                 if let Err(e) = service.reconcile_session_branches().await {
                     debug!("reconcile_session_branches failed: {e}");
                 }
-                if let Err(e) = service.fetch_pr_status(None).await {
+                if let Err(e) = service.fetch_pr_status(None, true).await {
                     debug!("PR metadata refresh failed: {e}");
                 }
             }
@@ -4074,6 +4136,14 @@ pub(crate) fn session_info_from_session(
     session: &WorktreeSession,
     project_name: &str,
 ) -> SessionInfo {
+    let branch_state = effective_pr_state(session.pr_state, session.pr_merged);
+    let has_open_links = session.open_linked_merge_requests();
+    // Older clients use either wire field to select sessions for bulk cleanup.
+    let pr_state = if has_open_links && branch_state == crate::git::PrState::Merged {
+        crate::git::PrState::Open
+    } else {
+        branch_state
+    };
     SessionInfo {
         id: session.id.as_uuid().to_string(),
         session_id: session.id,
@@ -4086,7 +4156,7 @@ pub(crate) fn session_info_from_session(
         project_name: project_name.to_string(),
         pr_number: session.pr_number,
         pr_url: session.pr_url.clone(),
-        pr_state: effective_pr_state(session.pr_state, session.pr_merged),
+        pr_state,
         pr_draft: session.pr_draft,
         pr_labels: session.pr_labels.clone(),
         review_decision: session.review_decision,
@@ -4096,7 +4166,7 @@ pub(crate) fn session_info_from_session(
         unread: session.unread,
         stack_parent_session_id: session.stack_parent_session_id,
         pr_base_branch: session.pr_base_branch.clone(),
-        pr_merged: session.pr_merged,
+        pr_merged: pr_state == crate::git::PrState::Merged,
         current_section: session.current_section.clone(),
         section_override: session.section_override.clone(),
         entered_section_at: Some(session.entered_section_at),
@@ -4375,7 +4445,7 @@ impl CommanderService {
         budget: Duration,
     ) -> Result<Option<String>> {
         self.ensure_session_exists(id).await?;
-        match tokio::time::timeout(budget, self.refresh_pr_status(Some(id))).await {
+        match tokio::time::timeout(budget, self.refresh_reviews(Some(id), false)).await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 debug!(%error, "Jira lookup could not refresh review metadata; using cached metadata and names")
@@ -6359,6 +6429,8 @@ mod tests {
 
     fn approval_test_info() -> crate::git::PrInfo {
         crate::git::PrInfo {
+            created_at: None,
+
             title: Some("ABC-123 review title".into()),
             number: 42,
             url: "https://example/pr/42".into(),
@@ -6371,6 +6443,203 @@ mod tests {
             head_sha: Some("head".into()),
             approval_summary: Some(Box::new(approval_test_observation())),
         }
+    }
+
+    #[tokio::test]
+    async fn a_replacement_open_review_restarts_automatic_section_assignment() {
+        use crate::git::{PrCheckResult, PrState};
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (_, sid) = seed_project_session(&svc).await;
+        let mut review = approval_test_info();
+        review.state = PrState::Merged;
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(review.clone()))])
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.store.read().await.sessions[&sid]
+                .current_section
+                .as_deref(),
+            Some("Merged")
+        );
+
+        review.state = PrState::Open;
+        review.number = 43;
+        review.url = "https://example/pr/43".into();
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(review.clone()))])
+            .await
+            .unwrap();
+        let state = svc.store.read().await;
+        assert_eq!(state.sessions[&sid].pr_number, Some(43));
+        assert_eq!(
+            state.sessions[&sid].current_section.as_deref(),
+            Some("In Review")
+        );
+        drop(state);
+
+        svc.store
+            .mutate(move |state| {
+                state.get_session_mut(&sid).unwrap().current_section = Some("Merged".into());
+            })
+            .await
+            .unwrap();
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(review))])
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.store.read().await.sessions[&sid]
+                .current_section
+                .as_deref(),
+            Some("In Review")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_newer_direct_observation_supersedes_an_unavailable_branch_check() {
+        use crate::git::{PrCheckResult, PrState, hosting::gitlab::MergeRequestUrl};
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (_, sid) = seed_project_session(&svc).await;
+        let mut review = approval_test_info();
+        review.url = "https://gitlab.example.com/team/repo/-/merge_requests/42".into();
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(review.clone()))])
+            .await
+            .unwrap();
+        let alias = "http://gitlab.example.com/team/repo/-/merge_requests/42";
+        let checked_at = Utc::now();
+        svc.persist_linked_merge_request(
+            sid,
+            MergeRequestUrl::parse(alias).unwrap(),
+            review.clone(),
+            checked_at,
+        )
+        .await
+        .unwrap();
+        review.state = PrState::Merged;
+        let (provider, epoch) = svc.review_provider_snapshot().await;
+        svc.apply_review_results(
+            provider,
+            epoch,
+            Utc::now(),
+            vec![(sid, PrCheckResult::FetchFailed)],
+            vec![(sid, alias.into(), Some(review))],
+        )
+        .await
+        .unwrap();
+        let reviews = svc.session_merge_requests(sid).await.unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].pr_state, PrState::Merged);
+        assert!(svc.unlink_merge_request(sid, alias).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn newest_open_link_drives_sections_until_it_settles() {
+        use crate::git::{PrCheckResult, PrState};
+        let dir = tempfile::TempDir::new().unwrap();
+        let config: Config = toml::from_str(
+            "code_host_provider = 'gitlab'\n\
+             [[sections]]\nname = 'Waiting for Approval'\npr_state = 'open'\nis_draft = false\n\
+             [[sections]]\nname = 'Done'\npr_state = 'merged'",
+        )
+        .unwrap();
+        let svc = service_with_config(&dir, config);
+        let (_, sid) = seed_project_session(&svc).await;
+        let mut branch = approval_test_info();
+        branch.url = "https://gitlab.example.com/team/branch-repo/-/merge_requests/42".into();
+        let mut linked = branch.clone();
+        linked.url = "https://gitlab.example.com/team/other-repo/-/merge_requests/42".into();
+        let checked_at = Utc::now();
+        branch.created_at = Some(checked_at - chrono::Duration::seconds(60));
+        linked.created_at = Some(checked_at - chrono::Duration::seconds(30));
+        linked.is_draft = true;
+
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(branch.clone()))])
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.store.read().await.sessions[&sid]
+                .current_section
+                .as_deref(),
+            Some("Waiting for Approval")
+        );
+        let parse_link =
+            || crate::git::hosting::gitlab::MergeRequestUrl::parse(&linked.url).unwrap();
+        svc.persist_linked_merge_request(sid, parse_link(), linked.clone(), checked_at)
+            .await
+            .unwrap();
+        svc.persist_linked_merge_request(sid, parse_link(), linked.clone(), checked_at)
+            .await
+            .unwrap();
+        assert_eq!(svc.session_merge_requests(sid).await.unwrap().len(), 2);
+        assert_eq!(svc.store.read().await.sessions[&sid].current_section, None);
+        let mut merged_branch = branch.clone();
+        merged_branch.state = PrState::Merged;
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(merged_branch))])
+            .await
+            .unwrap();
+        let wire = svc.find_session(&sid.to_string()).await.unwrap().unwrap();
+        assert!(!wire.pr_merged);
+        assert_eq!(wire.pr_state, PrState::Open);
+        assert!(svc.delete_merged_session(&sid).await.is_err());
+        assert!(svc.store.read().await.get_session(&sid).is_some());
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(branch.clone()))])
+            .await
+            .unwrap();
+        let (provider, epoch) = svc.review_provider_snapshot().await;
+        svc.apply_review_results(
+            provider,
+            epoch,
+            Utc::now(),
+            Vec::new(),
+            vec![(sid, linked.url.clone(), None)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.session_merge_requests(sid).await.unwrap()[0].pr_url,
+            linked.url
+        );
+        assert!(
+            svc.session_merge_requests(sid).await.unwrap()[0]
+                .approval_summary
+                .as_ref()
+                .unwrap()
+                .stale
+        );
+
+        linked.state = PrState::Merged;
+        svc.apply_review_results(
+            provider,
+            epoch,
+            Utc::now(),
+            Vec::new(),
+            vec![(sid, linked.url.clone(), Some(linked.clone()))],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            svc.session_merge_requests(sid).await.unwrap()[0].pr_url,
+            branch.url
+        );
+        assert_eq!(
+            svc.store.read().await.sessions[&sid]
+                .current_section
+                .as_deref(),
+            Some("Waiting for Approval")
+        );
+
+        branch.state = PrState::Merged;
+        svc.apply_pr_results(vec![(sid, PrCheckResult::Found(branch))])
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.store.read().await.sessions[&sid]
+                .current_section
+                .as_deref(),
+            Some("Done")
+        );
+        assert!(svc.unlink_merge_request(sid, &linked.url).await.unwrap());
+        assert_eq!(svc.session_merge_requests(sid).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -6699,6 +6968,8 @@ mod tests {
         let (_pid, sid) = seed_project_session(&svc).await;
 
         let info = PrInfo {
+            created_at: None,
+
             title: Some("ABC-123 review title".into()),
             number: 42,
             url: "https://example/pr/42".to_string(),
@@ -6750,6 +7021,8 @@ mod tests {
         let poll_started = Utc::now() - chrono::Duration::seconds(3);
         let refresh_started = poll_started + chrono::Duration::seconds(1);
         let found = PrCheckResult::Found(PrInfo {
+            created_at: None,
+
             title: Some("ABC-123 review title".into()),
             number: 42,
             url: "https://example/pr/42".to_string(),
@@ -6817,6 +7090,8 @@ mod tests {
         let (_pid, sid) = seed_project_session(&svc).await;
         let (provider, epoch) = svc.review_provider_snapshot().await;
         let found = PrCheckResult::Found(PrInfo {
+            created_at: None,
+
             title: Some("ABC-123 review title".into()),
             number: 42,
             url: "https://example/pr/42".to_string(),
@@ -6961,6 +7236,8 @@ mod tests {
         let (_pid, sid) = seed_project_session(&svc).await;
         let review = |number| {
             PrCheckResult::Found(PrInfo {
+                created_at: None,
+
                 title: Some("ABC-123 review title".into()),
                 number,
                 url: format!("https://github.example/pr/{number}"),
@@ -8218,6 +8495,8 @@ mod tests {
         svc.apply_pr_results(vec![(
             sid,
             crate::git::PrCheckResult::Found(crate::git::PrInfo {
+                created_at: None,
+
                 title: Some("ABC-123 review title".into()),
                 number: 7,
                 url: "https://example.invalid/pr/7".to_string(),
@@ -8788,6 +9067,8 @@ printf '[{"iid":84,"title":"JIRA-123 review","web_url":"https://gitlab.example/e
                     // The fake gh is now blocked inside the refresh's host query,
                     // so this check started strictly after the refresh did.
                     let found = PrCheckResult::Found(PrInfo {
+                        created_at: None,
+
                         title: Some("ABC-123 review title".into()),
                         number: 99,
                         url: "https://github.com/example/repo/pull/99".to_string(),

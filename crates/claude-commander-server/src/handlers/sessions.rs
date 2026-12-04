@@ -16,7 +16,7 @@ use claude_commander_core::api::{
     SetSessionBaseOutcome,
 };
 use claude_commander_core::session::SessionLookup;
-use claude_commander_protocol::api::{CreatedId, MarkUnread, PatchSession};
+use claude_commander_protocol::api::{CreatedId, MarkUnread, PatchSession, SessionMergeRequest};
 use serde::Deserialize;
 
 use crate::error::{ApiError, error_response};
@@ -24,6 +24,18 @@ use crate::extract::SafeJson;
 use crate::state::AppState;
 
 use super::{parse_session_id, run_local};
+
+pub async fn merge_requests(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<SessionMergeRequest>>, ApiError> {
+    Ok(Json(
+        state
+            .service
+            .session_merge_requests(parse_session_id(&id)?)
+            .await?,
+    ))
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
@@ -166,6 +178,14 @@ pub async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let id = parse_session_id(&id)?;
     run_local(move || async move { state.service.delete_session(&id).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn delete_merged(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let id = parse_session_id(&id)?;
+    run_local(move || async move { state.service.delete_merged_session(&id).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

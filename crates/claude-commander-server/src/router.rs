@@ -111,6 +111,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/find", get(sessions::find))
         .route("/sessions/unread", post(sessions::unread))
         .route("/sessions/{q}/detail", get(sessions::detail))
+        .route(
+            "/sessions/{id}/merge-requests",
+            get(sessions::merge_requests),
+        )
         .route("/sessions/{q}/pane", get(sessions::pane))
         .route("/sessions/{id}/kill", post(sessions::kill))
         .route("/sessions/{id}/restart", post(sessions::restart))
@@ -126,6 +130,7 @@ pub fn build_router(state: AppState) -> Router {
             "/sessions/{id}",
             delete(sessions::delete).patch(sessions::patch),
         )
+        .route("/sessions/{id}/merged", delete(sessions::delete_merged))
         .route("/sessions/{id}/preview", get(sessions::preview))
         .route("/sessions/{id}/branch-diff", get(sessions::branch_diff))
         .route("/sessions/{id}/read", post(sessions::read))

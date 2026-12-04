@@ -40,7 +40,7 @@ pub struct StateStore {
     /// disk reads until a host query replaces them. Clones share this snapshot;
     /// newer observations retain their persisted freshness, including failures
     /// recorded by another process.
-    initial_approvals: Arc<BTreeMap<SessionId, ApprovalSummary>>,
+    initial_approvals: Arc<InitialApprovals>,
     /// Modification time of the state file at last read/write (for change detection)
     last_mtime: Arc<RwLock<Option<SystemTime>>>,
     /// [`AppState::client_visible`] of the cached `state`, kept beside it so
@@ -407,22 +407,22 @@ pub fn open_lock_file(lock_path: &Path) -> Result<File> {
         .map_err(|e| ConfigError::SaveFailed(format!("Failed to open lock file: {}", e)).into())
 }
 
-fn startup_approval_observations(
-    state: &mut AppState,
-) -> Arc<BTreeMap<SessionId, ApprovalSummary>> {
+type InitialApprovals = BTreeMap<(SessionId, Option<String>), ApprovalSummary>;
+
+fn startup_approval_observations(state: &mut AppState) -> Arc<InitialApprovals> {
     state.mark_cached_approvals_stale();
-    Arc::new(
-        state
-            .sessions
-            .iter()
-            .filter_map(|(id, session)| {
-                session
-                    .approval_summary
-                    .clone()
-                    .map(|summary| (*id, summary))
-            })
-            .collect(),
-    )
+    let mut observations = BTreeMap::new();
+    for (id, session) in &state.sessions {
+        if let Some(summary) = &session.approval_summary {
+            observations.insert((*id, None), summary.clone());
+        }
+        for (url, request) in &session.linked_merge_requests {
+            if let Some(summary) = &request.info.approval_summary {
+                observations.insert((*id, Some(url.clone())), (**summary).clone());
+            }
+        }
+    }
+    Arc::new(observations)
 }
 
 /// Read state from disk, returning a fresh default if the file doesn't exist.
@@ -435,7 +435,7 @@ fn startup_approval_observations(
 /// older records), reverting the review diff to the stale frozen `base_commit`.
 fn read_state_from_disk(
     state_path: &PathBuf,
-    initial_approvals: &BTreeMap<SessionId, ApprovalSummary>,
+    initial_approvals: &InitialApprovals,
 ) -> Result<AppState> {
     if !state_path.exists() {
         return Ok(AppState::new());
@@ -448,12 +448,16 @@ fn read_state_from_disk(
         .map_err(|e| ConfigError::LoadFailed(format!("Failed to parse state file: {}", e)))?;
 
     state.backfill_base_branch();
-    for (id, initial) in initial_approvals {
-        if let Some(summary) = state
-            .sessions
-            .get_mut(id)
-            .and_then(|session| session.approval_summary.as_mut())
-        {
+    for ((id, url), initial) in initial_approvals {
+        if let Some(summary) = state.sessions.get_mut(id).and_then(|session| match url {
+            Some(url) => session
+                .linked_merge_requests
+                .get_mut(url)?
+                .info
+                .approval_summary
+                .as_deref_mut(),
+            None => session.approval_summary.as_mut(),
+        }) {
             let stored_stale = summary.stale;
             summary.stale = true;
             if summary != initial {

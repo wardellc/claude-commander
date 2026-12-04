@@ -596,6 +596,32 @@ async fn main() -> Result<()> {
             let count = service.refresh_pr_status(id.as_ref()).await?;
             println!("Refreshed PR/MR metadata for {count} session(s).");
         }
+        Some(command @ (Commands::LinkMr(_) | Commands::UnlinkMr(_))) => {
+            setup_logging(cli.debug, false)?;
+            let service =
+                claude_commander_core::api::CommanderService::for_cli(config, frontend())?;
+            let (args, link) = match command {
+                Commands::LinkMr(args) => (args, true),
+                Commands::UnlinkMr(args) => (args, false),
+                _ => unreachable!(),
+            };
+            let id = match args.session {
+                Some(session) => resolve_session_exact(&service, &session).await?.session_id,
+                None => {
+                    service
+                        .session_for_worktree(&std::env::current_dir()?)
+                        .await?
+                }
+            };
+            if link {
+                let url = service.link_merge_request(id, &args.url).await?;
+                println!("Linked {url} to session {id}");
+            } else if service.unlink_merge_request(id, &args.url).await? {
+                println!("Removed the merge request link from session {id}");
+            } else {
+                println!("Session {id} does not have that manual merge request link");
+            }
+        }
 
         Some(Commands::Status { session, json }) => {
             setup_logging(cli.debug, false)?;

@@ -879,7 +879,7 @@ impl SessionManager {
     /// Delete a session (remove from state)
     #[instrument(skip(self))]
     pub async fn delete_session(&self, session_id: &SessionId) -> Result<()> {
-        let plan = self.prepare_delete_session(session_id).await?;
+        let plan = self.prepare_delete_session(session_id, false).await?;
         self.finish_delete_session(plan).await;
         Ok(())
     }
@@ -887,6 +887,7 @@ impl SessionManager {
     pub(crate) async fn prepare_delete_session(
         &self,
         session_id: &SessionId,
+        only_merged: bool,
     ) -> Result<DeletePlan> {
         let provider = self.config_store.read().code_host_provider;
         // Resolve the owning project's repo path up front (needed to open the
@@ -914,7 +915,14 @@ impl SessionManager {
         let sid = *session_id;
         let (removed, pr_retargets) = self
             .store
-            .mutate(move |state| state.remove_session_retargeting_children(&sid))
+            .try_mutate(move |state| {
+                let session = state.get_session(&sid).ok_or(SessionError::NotFound(sid))?;
+                if only_merged && (!session.pr_is_merged() || session.open_linked_merge_requests())
+                {
+                    return Err(SessionError::InvalidState(sid).into());
+                }
+                Ok(state.remove_session_retargeting_children(&sid))
+            })
             .await?;
         let Some(session) = removed else {
             // A concurrent delete won the race and already removed it.

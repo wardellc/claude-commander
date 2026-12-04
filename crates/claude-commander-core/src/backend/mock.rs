@@ -557,6 +557,9 @@ impl CommanderBackend for MockBackend {
         self.deleted.lock().unwrap().push(id);
         Ok(())
     }
+    async fn delete_merged_session(&self, id: SessionId) -> BResult<()> {
+        self.delete_session(id).await
+    }
 
     async fn edit_session(
         &self,

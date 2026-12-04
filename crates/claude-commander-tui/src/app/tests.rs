@@ -5409,6 +5409,25 @@ async fn checkout_branch_submits_against_remote_backend() {
 }
 
 #[tokio::test]
+async fn delete_merged_pr_sessions_skips_sessions_with_open_links() {
+    let (mut remote_snap, _, _) = snapshot_with_one_session();
+    remote_snap.sessions[0].pr_merged = false;
+    remote_snap.sessions[0].pr_state = claude_commander_core::git::PrState::Merged;
+    let mut app = build_app_with_mock_remotes(vec![("buildbox", remote_snap)]);
+    app.bootstrap_backend_views().await;
+    app.refresh_backend_view(BackendId(1)).await;
+    app.handle_delete_merged_pr_sessions().await;
+    assert!(
+        app.ui_state
+            .status_message
+            .as_ref()
+            .unwrap()
+            .0
+            .contains("No sessions")
+    );
+}
+
+#[tokio::test]
 async fn delete_merged_pr_sessions_sweeps_remote_backends() {
     // A merged-PR session living on a remote backend must be swept by the bulk
     // "Delete merged-PR sessions" command — candidates come from every backend
