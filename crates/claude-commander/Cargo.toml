@@ -37,6 +37,8 @@ clap = { version = "4.6", features = ["derive"] }
 # Serialization (JSON + TOML output for the CLI subcommands)
 serde_json = { workspace = true }
 toml = "1.1"
+chrono = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 
 # Unix system calls — raise the file-descriptor rlimit at startup
 nix = { version = "0.31", features = ["resource"] }

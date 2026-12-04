@@ -89,6 +89,8 @@ pub enum Commands {
     LinkMr(MergeRequestArgs),
     /// Remove a manually linked GitLab merge request from a session.
     UnlinkMr(MergeRequestArgs),
+    /// Snooze a session in the running Commander GUI (CC_GUI_PORT, default 43188).
+    Snooze(SnoozeArgs),
     /// Show detailed status of a session
     Status {
         /// Session name or ID prefix
@@ -238,6 +240,19 @@ pub enum Commands {
         #[arg(long, conflicts_with = "start")]
         stop: bool,
     },
+}
+
+#[derive(Args)]
+pub struct SnoozeArgs {
+    /// Duration in minutes, hours, days, or weeks, such as 24h or 2d.
+    #[arg(long = "for", required_unless_present = "until", conflicts_with = "until", value_name = "DURATION")]
+    pub duration: Option<String>,
+    /// Wake date at local midnight, or an ISO date-time with an optional offset.
+    #[arg(long)]
+    pub until: Option<String>,
+    /// Exact session title or full ID. Defaults to the current session worktree.
+    #[arg(long)]
+    pub session: Option<String>,
 }
 
 #[derive(Args)]
