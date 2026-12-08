@@ -563,6 +563,14 @@ fn claude_content_state(content: &str) -> AgentState {
         return live_status_activity(line);
     }
 
+    if lines
+        .first()
+        .is_some_and(|line| line.trim_end().ends_with(" · esc to interrupt"))
+        && lines.iter().any(|line| line.trim() == "❯")
+    {
+        return AgentState::Working;
+    }
+
     // A short in-flight turn can have a bare spinner line without counters.
     // That is ambiguous, not proof of idleness (see the regression below).
     if lines.iter().any(|line| {
@@ -1416,6 +1424,20 @@ mod tests {
         assert_eq!(
             AgentKind::Claude.content_state("Choose:\n❯ 1. Allow once\n  2. Allow always\n"),
             AgentState::WaitingForInput
+        );
+    }
+
+    #[test]
+    fn claude_content_working_from_composer_footer() {
+        assert_eq!(
+            AgentKind::Claude.content_state(
+                "❯\n⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"
+            ),
+            AgentState::Working
+        );
+        assert_ne!(
+            AgentKind::Claude.content_state("Use the footer · esc to interrupt"),
+            AgentState::Working
         );
     }
 
