@@ -345,11 +345,7 @@ mod tests {
         let raw = serde_json::to_string(&h).unwrap();
         let p = pane_infos(&format!("s|1|1|0||new|{raw}|✳ idle"));
         assert!(p["s"].hook.is_none());
-        assert!(
-            pane_infos("s|1|1|0||new|broken|title")["s"]
-                .hook
-                .is_none()
-        );
+        assert!(pane_infos("s|1|1|0||new|broken|title")["s"].hook.is_none());
     }
 
     #[test]
