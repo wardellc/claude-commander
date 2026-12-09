@@ -563,10 +563,10 @@ fn claude_content_state(content: &str) -> AgentState {
         return live_status_activity(line);
     }
 
-    if lines
-        .first()
-        .is_some_and(|line| line.trim_end().ends_with(" · esc to interrupt"))
-        && lines.iter().any(|line| line.trim() == "❯")
+    if lines.first().is_some_and(|line| {
+        line.split(" · ")
+            .any(|hint| hint.trim() == "esc to interrupt")
+    }) && lines.iter().any(|line| line.trim() == "❯")
     {
         return AgentState::Working;
     }
@@ -1431,7 +1431,7 @@ mod tests {
     fn claude_content_working_from_composer_footer() {
         assert_eq!(
             AgentKind::Claude.content_state(
-                "❯\n⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"
+                "❯\n⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← agents"
             ),
             AgentState::Working
         );

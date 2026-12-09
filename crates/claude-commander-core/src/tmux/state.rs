@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use tracing::debug;
 
-// tmux can replace tabs in format output when its client locale is unset.
-const PANE_FORMAT: &str = "#{session_name}|#{window_active}|#{pane_active}|#{pane_dead}|#{pane_dead_status}|#{@cc_agent_generation}|#{@cc_agent_status}|#{pane_title}";
+// The tmux -u flag preserves tab separators when the service locale is unset.
+const PANE_FORMAT: &str = "#{session_name}\t#{window_active}\t#{pane_active}\t#{pane_dead}\t#{pane_dead_status}\t#{@cc_agent_generation}\t#{@cc_agent_status}\t#{pane_title}";
 
 #[derive(Clone, Debug)]
 struct PaneInfo {
@@ -24,7 +24,7 @@ fn pane_infos(output: &str) -> HashMap<String, PaneInfo> {
     output
         .lines()
         .filter_map(|line| {
-            let mut f = line.splitn(8, '|');
+            let mut f = line.splitn(8, '\t');
             let name = f.next()?;
             if f.next()? != "1" || f.next()? != "1" {
                 return None;
@@ -178,7 +178,7 @@ impl AgentStateDetector {
         }
         let panes = self
             .executor
-            .execute(&["list-panes", "-t", name, "-F", PANE_FORMAT])
+            .execute(&["-u", "list-panes", "-t", name, "-F", PANE_FORMAT])
             .await;
         let pane = panes.ok().and_then(|s| pane_infos(&s).remove(name));
         let state = if let Some(pane) = pane {
@@ -203,7 +203,7 @@ impl AgentStateDetector {
     }
     async fn capture_visible_pane(&self, name: &str) -> crate::Result<String> {
         self.executor
-            .execute(&["capture-pane", "-t", name, "-p"])
+            .execute(&["-u", "capture-pane", "-t", name, "-p"])
             .await
     }
     pub async fn detect_all(
@@ -241,7 +241,7 @@ impl AgentStateDetector {
         }
         let panes = self
             .executor
-            .execute(&["list-panes", "-a", "-F", PANE_FORMAT])
+            .execute(&["-u", "list-panes", "-a", "-F", PANE_FORMAT])
             .await
             .map(|s| pane_infos(&s))
             .unwrap_or_default();
@@ -343,9 +343,13 @@ mod tests {
             1,
         );
         let raw = serde_json::to_string(&h).unwrap();
-        let p = pane_infos(&format!("s|1|1|0||new|{raw}|✳ idle"));
+        let p = pane_infos(&format!("s\t1\t1\t0\t\tnew\t{raw}\t✳ idle"));
         assert!(p["s"].hook.is_none());
-        assert!(pane_infos("s|1|1|0||new|broken|title")["s"].hook.is_none());
+        assert!(
+            pane_infos("s\t1\t1\t0\t\tnew\tbroken\ttitle")["s"]
+                .hook
+                .is_none()
+        );
     }
 
     #[test]
@@ -396,10 +400,10 @@ mod tests {
     #[test]
     fn batch_titles_select_only_the_active_window_and_pane() {
         let titles = pane_infos(
-            "s|0|1|0||||inactive window\ns|1|0|0||||inactive pane\ns|1|1|0||||working|with separator\nmalformed\n",
+            "s\t0\t1\t0\t\t\t\tinactive window\ns\t1\t0\t0\t\t\t\tinactive pane\ns\t1\t1\t0\t\t\t\tworking\twith tab\nmalformed\n",
         );
         assert_eq!(titles.len(), 1);
-        assert_eq!(titles["s"].title, "working|with separator");
+        assert_eq!(titles["s"].title, "working\twith tab");
     }
 
     // -- cache TTL boundary tests --
