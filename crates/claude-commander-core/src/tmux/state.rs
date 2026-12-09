@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 use tracing::debug;
 
+// The tmux -u flag preserves tab separators when the service locale is unset.
 const PANE_FORMAT: &str = "#{session_name}\t#{window_active}\t#{pane_active}\t#{pane_dead}\t#{pane_dead_status}\t#{@cc_agent_generation}\t#{@cc_agent_status}\t#{pane_title}";
 
 #[derive(Clone, Debug)]
@@ -177,7 +178,7 @@ impl AgentStateDetector {
         }
         let panes = self
             .executor
-            .execute(&["list-panes", "-t", name, "-F", PANE_FORMAT])
+            .execute(&["-u", "list-panes", "-t", name, "-F", PANE_FORMAT])
             .await;
         let pane = panes.ok().and_then(|s| pane_infos(&s).remove(name));
         let state = if let Some(pane) = pane {
@@ -202,7 +203,7 @@ impl AgentStateDetector {
     }
     async fn capture_visible_pane(&self, name: &str) -> crate::Result<String> {
         self.executor
-            .execute(&["capture-pane", "-t", name, "-p"])
+            .execute(&["-u", "capture-pane", "-t", name, "-p"])
             .await
     }
     pub async fn detect_all(
@@ -240,7 +241,7 @@ impl AgentStateDetector {
         }
         let panes = self
             .executor
-            .execute(&["list-panes", "-a", "-F", PANE_FORMAT])
+            .execute(&["-u", "list-panes", "-a", "-F", PANE_FORMAT])
             .await
             .map(|s| pane_infos(&s))
             .unwrap_or_default();
