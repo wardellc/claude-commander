@@ -986,7 +986,7 @@ impl SessionManager {
     ) {
         for r in retargets {
             if let Err(message) = crate::git::hosting::try_retarget_review_base(
-                provider,
+                r.provider.unwrap_or(provider),
                 &r.repo_path,
                 r.pr_number,
                 &r.new_base_branch,

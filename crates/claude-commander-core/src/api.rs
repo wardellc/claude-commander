@@ -53,6 +53,31 @@ use crate::tmux::{AgentStateDetector, StatusBarInfo, TmuxExecutor};
 use claude_commander_protocol::api::ReviewedFileMark;
 use claude_commander_viewmodel::review::DiffHashes;
 
+/// Outcome of a synchronous review refresh after its results have been saved.
+#[derive(Debug, Default)]
+pub struct ReviewRefreshReport {
+    pub branch_checks: usize,
+    pub linked_checks: usize,
+    pub failures: Vec<String>,
+}
+
+impl ReviewRefreshReport {
+    pub fn successful_checks(&self) -> usize {
+        self.branch_checks + self.linked_checks - self.failures.len()
+    }
+
+    fn require_complete(self) -> Result<usize> {
+        if self.failures.is_empty() {
+            return Ok(self.branch_checks);
+        }
+        Err(crate::error::GitError::OperationFailed(format!(
+            "PR/MR metadata lookup failed for {}",
+            self.failures.join(", ")
+        ))
+        .into())
+    }
+}
+
 /// High-level service that wraps `SessionManager`, state stores, and agent
 /// detection into a single entry point. Both the CLI and TUI route through
 /// this rather than wiring the pieces together independently.
@@ -310,8 +335,8 @@ impl CommanderService {
 
     /// React to a committed config whose code host may have changed; callers
     /// hold `review_provider_lock`. Any provider or hostname change drops the
-    /// cached `glab` probe and wakes the PR poller; a provider change also
-    /// bumps the provider epoch and invalidates all review metadata.
+    /// cached `glab` probe, fences in-flight lookups, and wakes the PR poller.
+    /// A provider change also invalidates all review metadata.
     async fn apply_code_host_change(
         &self,
         old_provider: CodeHostProvider,
@@ -326,9 +351,9 @@ impl CommanderService {
             .glab_available
             .lock()
             .expect("glab availability poisoned") = None;
+        self.review_provider_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if provider_changed {
-            self.review_provider_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.invalidate_review_metadata(new_config).await?;
         }
         self.pr_refresh.notify_one();
@@ -588,13 +613,15 @@ impl CommanderService {
     /// Reload config from disk if the file changed since the last read.
     pub async fn reload_config(&self) -> Result<bool> {
         let _guard = self.review_provider_lock.lock().await;
-        let old_provider = self.config_store.read().code_host_provider;
+        let (old_provider, old_hostname) = {
+            let config = self.config_store.read();
+            (config.code_host_provider, config.gitlab_hostname.clone())
+        };
         let reloaded = self.config_store.reload_if_changed()?;
         if reloaded {
             let new_config = self.config_store.read().clone();
-            // Reload reacts to a provider change only: a hostname-only hand
-            // edit leaves the cached `glab` probe in place.
-            self.apply_code_host_change(old_provider, false, &new_config)
+            let hostname_changed = old_hostname != new_config.gitlab_hostname;
+            self.apply_code_host_change(old_provider, hostname_changed, &new_config)
                 .await?;
         }
         Ok(reloaded)
@@ -2775,7 +2802,7 @@ impl CommanderService {
         let pr = match pr_retarget {
             None => PrRetarget::NoPr,
             Some(r) => match crate::git::hosting::try_retarget_review_base(
-                provider,
+                r.provider.unwrap_or(provider),
                 &r.repo_path,
                 r.pr_number,
                 &r.new_base_branch,
@@ -2968,6 +2995,15 @@ impl CommanderService {
     /// Refresh and persist PR/MR metadata before returning, without a background loop.
     /// `None` refreshes all eligible sessions; `Some` restricts the host query to one.
     pub async fn refresh_pr_status(&self, session: Option<&SessionId>) -> Result<usize> {
+        self.refresh_pr_status_report(session)
+            .await?
+            .require_complete()
+    }
+
+    pub async fn refresh_pr_status_report(
+        &self,
+        session: Option<&SessionId>,
+    ) -> Result<ReviewRefreshReport> {
         self.refresh_reviews(session, true).await
     }
 
@@ -2975,7 +3011,7 @@ impl CommanderService {
         &self,
         session: Option<&SessionId>,
         include_linked: bool,
-    ) -> Result<usize> {
+    ) -> Result<ReviewRefreshReport> {
         // Distinct from the TUI's `pr.refresh_status`, which only wakes the
         // background loop (`request_pr_refresh`) rather than calling this.
         self.telemetry.feature("pr.refresh_sync");
@@ -2990,7 +3026,7 @@ impl CommanderService {
         &self,
         session: Option<&SessionId>,
         include_linked: bool,
-    ) -> Result<usize> {
+    ) -> Result<ReviewRefreshReport> {
         // Stamp the check as it starts, before any host query: whichever of two
         // overlapping checks started later saw the fresher host state, so it
         // must win however the two finish (see `apply_pr_results_at_epoch`).
@@ -3003,39 +3039,80 @@ impl CommanderService {
             Vec::new()
         };
         if targets.is_empty() && linked.is_empty() {
-            return Ok(0);
+            return Ok(ReviewRefreshReport::default());
         }
-        if !self.code_host_cli_available(provider).await {
-            let failed = targets
-                .iter()
-                .map(|(id, ..)| (*id, PrCheckResult::FetchFailed))
-                .collect();
-            let linked = merge_requests::poll_linked_reviews(linked).await;
-            self.apply_review_results(provider, epoch, checked_at, failed, linked)
-                .await?;
-            return Err(crate::error::GitError::CodeHostCliUnavailable { provider }.into());
-        }
-        let branch_checks = futures::stream::iter(targets.into_iter().map(
-            |(id, branch, repo_path, created_at)| async move {
-                (
-                    id,
-                    crate::git::hosting::check_review_for_branch(
-                        provider, &repo_path, &branch, created_at,
-                    )
-                    .await,
+        let gitlab_hostname = self.config_store.read().gitlab_hostname.clone();
+        let mut providers = HashMap::new();
+        for (_, _, path, _) in &targets {
+            providers.entry(path.clone()).or_insert_with(|| {
+                let origin = GitBackend::open(path)
+                    .ok()
+                    .and_then(|repo| repo.origin_url());
+                crate::git::hosting::review_provider(
+                    origin.as_deref(),
+                    gitlab_hostname.as_deref(),
+                    provider,
                 )
+            });
+        }
+        let check_cli = |candidate| {
+            let needed = providers.values().any(|selected| *selected == candidate);
+            async move { needed && self.code_host_cli_available(candidate).await }
+        };
+        let (github_available, gitlab_available) = tokio::join!(
+            check_cli(CodeHostProvider::Github),
+            check_cli(CodeHostProvider::Gitlab),
+        );
+        let branch_checks = futures::stream::iter(targets.into_iter().map(
+            |(id, branch, repo_path, created_at)| {
+                let selected = providers[&repo_path];
+                async move {
+                    let available = match selected {
+                        CodeHostProvider::Github => github_available,
+                        CodeHostProvider::Gitlab => gitlab_available,
+                    };
+                    let result = if available {
+                        crate::git::hosting::check_review_for_branch(
+                            selected, &repo_path, &branch, created_at,
+                        )
+                        .await
+                    } else {
+                        PrCheckResult::FetchFailed
+                    };
+                    let failure = matches!(result, PrCheckResult::FetchFailed).then(|| {
+                        let reason = if available {
+                            "lookup failed"
+                        } else {
+                            "CLI unavailable"
+                        };
+                        format!(
+                            "{} [{}] ({} {reason})",
+                            repo_path.display(),
+                            branch,
+                            selected.cli_name()
+                        )
+                    });
+                    ((id, result), failure)
+                }
             },
         ))
         .buffer_unordered(PR_FANOUT_CONCURRENCY)
         .collect::<Vec<_>>();
-        let (results, linked) =
+        let (checks, linked) =
             tokio::join!(branch_checks, merge_requests::poll_linked_reviews(linked));
-        let failed = results
-            .iter()
-            .filter(|(_, result)| matches!(result, PrCheckResult::FetchFailed))
-            .count();
-        let failed_linked = linked.iter().filter(|(_, _, info)| info.is_none()).count();
-        let count = results.len();
+        let (results, branch_failures): (Vec<_>, Vec<_>) = checks.into_iter().unzip();
+        let mut report = ReviewRefreshReport {
+            branch_checks: results.len(),
+            linked_checks: linked.len(),
+            failures: branch_failures.into_iter().flatten().collect(),
+        };
+        report.failures.extend(
+            linked
+                .iter()
+                .filter(|(_, _, info)| info.is_none())
+                .map(|(_, url, _)| format!("{url} (linked merge request lookup failed)")),
+        );
+        report.failures.sort();
         if !self
             .apply_review_results(provider, epoch, checked_at, results, linked)
             .await?
@@ -3045,12 +3122,7 @@ impl CommanderService {
             )
             .into());
         }
-        if failed > 0 || failed_linked > 0 {
-            return Err(crate::error::GitError::OperationFailed(format!(
-                "PR/MR metadata refresh failed for {failed} of {count} branch checks and {failed_linked} explicitly linked requests; check code-host CLI authentication and connectivity",
-            )).into());
-        }
-        Ok(count)
+        Ok(report)
     }
 
     /// Request an immediate PR-metadata refresh. Wakes the background PR-status
@@ -3316,7 +3388,11 @@ impl CommanderService {
                 if let Err(e) = service.reconcile_session_branches().await {
                     debug!("reconcile_session_branches failed: {e}");
                 }
-                if let Err(e) = service.fetch_pr_status(None, true).await {
+                if let Err(e) = service
+                    .fetch_pr_status(None, true)
+                    .await
+                    .and_then(ReviewRefreshReport::require_complete)
+                {
                     debug!("PR metadata refresh failed: {e}");
                 }
             }
@@ -4449,6 +4525,12 @@ impl CommanderService {
     ) -> Result<Option<String>> {
         self.ensure_session_exists(id).await?;
         match tokio::time::timeout(budget, self.refresh_reviews(Some(id), false)).await {
+            Ok(Ok(report)) if !report.failures.is_empty() => {
+                debug!(
+                    failures = report.failures.len(),
+                    "Jira lookup used cached review metadata after a failed lookup"
+                );
+            }
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 debug!(%error, "Jira lookup could not refresh review metadata; using cached metadata and names")
@@ -5307,10 +5389,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gitlab_hostname_edit_resets_cli_probe_and_wakes_pr_refresh() {
+    async fn gitlab_hostname_edit_fences_lookups_resets_cli_probe_and_wakes_pr_refresh() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = service(&dir);
         *svc.glab_available.lock().unwrap() = Some((std::time::Instant::now(), false));
+        let (_, old_epoch) = svc.review_provider_snapshot().await;
         svc.edit_code_host_config(|config| {
             config.gitlab_hostname = Some("gitlab.example.com".into());
             Ok(())
@@ -5319,6 +5402,7 @@ mod tests {
         .unwrap();
         assert!(svc.glab_available.lock().unwrap().is_none());
         assert!(futures::FutureExt::now_or_never(svc.pr_refresh.notified()).is_some());
+        assert_ne!(svc.review_provider_snapshot().await.1, old_epoch);
     }
 
     #[tokio::test]
@@ -9116,6 +9200,47 @@ fi
                         .pr_number,
                     Some(number)
                 );
+                let other_path = dir.path().join("other-provider");
+                std::fs::create_dir(&other_path).unwrap();
+                run_git(&other_path, &["init"]);
+                let (origin, other_number) = if gitlab {
+                    ("git@github.com:example/other.git", 42)
+                } else {
+                    ("git@gitlab.com:example/other.git", 84)
+                };
+                run_git(&other_path, &["remote", "add", "origin", origin]);
+                let other = Project::new("other-provider", other_path.clone(), "main");
+                let other_session =
+                    WorktreeSession::new(other.id, "other", "other", other_path, "claude");
+                let other_id = other_session.id;
+                svc.store()
+                    .mutate(move |state| {
+                        state.add_project(other);
+                        state.add_session(other_session);
+                    })
+                    .await
+                    .unwrap();
+                let report = svc.refresh_pr_status_report(None).await.unwrap();
+                assert_eq!(report.successful_checks(), 3);
+                assert_eq!(
+                    svc.store()
+                        .read()
+                        .await
+                        .get_session(&other_id)
+                        .unwrap()
+                        .pr_number,
+                    Some(other_number)
+                );
+
+                std::fs::write(
+                    std::env::var_os("CC_TEST_PR_REFRESH_FAIL").unwrap(),
+                    "first",
+                )
+                .unwrap();
+                let report = svc.refresh_pr_status_report(None).await.unwrap();
+                assert_eq!(report.successful_checks(), 2);
+                assert_eq!(report.failures.len(), 1);
+                assert!(report.failures[0].contains(&format!("{} [first]", dir.path().display())));
                 std::fs::write(std::env::var_os("CC_TEST_PR_REFRESH_FAIL").unwrap(), "fail")
                     .unwrap();
                 assert!(svc.refresh_pr_status(Some(&first_id)).await.is_err());
@@ -9149,7 +9274,10 @@ fi
             &gh,
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then exit 0; fi
-if [ -f "$CC_TEST_PR_REFRESH_FAIL" ]; then exit 1; fi
+if [ -f "$CC_TEST_PR_REFRESH_FAIL" ]; then
+  failure=$(cat "$CC_TEST_PR_REFRESH_FAIL")
+  case "$failure:$*" in fail:*|first:*--head\ first*|first:*source_branch=first*) exit 1 ;; esac
+fi
 if [ "$1" = "api" ]; then
   printf '%s' '{"data":{"repository":{"pullRequest":{"headRefOid":"head","reviewDecision":"APPROVED","latestOpinionatedReviews":{"totalCount":1,"nodes":[{"author":{"login":"owner"},"state":"APPROVED"}]}}}}}'
 else
@@ -9165,7 +9293,10 @@ fi
         let glab = dir.path().join("glab");
         std::fs::write(&glab, r#"#!/bin/sh
 if [ "$1" = "--version" ]; then exit 0; fi
-if [ -f "$CC_TEST_PR_REFRESH_FAIL" ]; then exit 1; fi
+if [ -f "$CC_TEST_PR_REFRESH_FAIL" ]; then
+  failure=$(cat "$CC_TEST_PR_REFRESH_FAIL")
+  case "$failure:$*" in fail:*|first:*--head\ first*|first:*source_branch=first*) exit 1 ;; esac
+fi
 case "$2" in
   */approvals)
     printf '%s' '{"approved":true,"approvals_required":1,"approvals_left":0,"approved_by":[{"user":{"id":1}}]}'

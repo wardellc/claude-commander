@@ -126,11 +126,16 @@ for all sessions:
 claude-commander refresh-pr
 ```
 
-The command queries the selected code host (`gh` for GitHub or `glab` for GitLab), waits for the fetch, and saves the metadata before exiting. The
-running session list picks it up through state sync, without waiting for the
-next PR poll. It also works when periodic PR checks are disabled. A missing
-session, unavailable code-host CLI, or failed fetch exits unsuccessfully;
-failed fetches preserve previously cached PR metadata.
+Commander uses the repository's `origin` to choose GitHub or GitLab when
+it recognizes the host. For other remotes it uses the configured provider.
+It saves the results before exiting, even when periodic checks are disabled.
+The running session list picks up saved metadata through state sync.
+
+Failed checks preserve the previously cached metadata. The command lists each
+failed repository and branch or linked request. An all-session refresh with
+some successful checks reports the partial result and exits successfully.
+A failed targeted refresh or an all-session refresh with only failures exits
+unsuccessfully.
 
 For agent instructions: “After creating a PR, run
 `claude-commander refresh-pr <session-name-or-id>` to update the session list.”

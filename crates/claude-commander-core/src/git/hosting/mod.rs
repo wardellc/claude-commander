@@ -26,6 +26,42 @@ pub async fn list_repositories(mut host: CodeHost, timeout: Duration) -> Result<
     Ok(RepositoryListing { host, repositories })
 }
 
+pub(crate) fn review_provider(
+    origin: Option<&str>,
+    gitlab_hostname: Option<&str>,
+    fallback: CodeHostProvider,
+) -> CodeHostProvider {
+    let remote = origin.and_then(|url| gix::url::parse(url.as_bytes().into()).ok());
+    let configured_gitlab = gitlab_hostname
+        .and_then(|hostname| gix::url::parse(format!("https://{hostname}").as_bytes().into()).ok());
+    let gitlab_host = configured_gitlab.as_ref().and_then(gix::url::Url::host);
+    let Some(host) = remote.as_ref().and_then(gix::url::Url::host) else {
+        return fallback;
+    };
+    if host.eq_ignore_ascii_case("github.com") {
+        CodeHostProvider::Github
+    } else if host.eq_ignore_ascii_case("gitlab.com")
+        || gitlab_host.is_some_and(|configured| host.eq_ignore_ascii_case(configured))
+    {
+        CodeHostProvider::Gitlab
+    } else {
+        fallback
+    }
+}
+
+/// Identify the provider that returned a stored review URL.
+pub fn provider_from_review_url(review_url: &str) -> Option<CodeHostProvider> {
+    if gitlab::MergeRequestUrl::parse(review_url).is_ok() {
+        return Some(CodeHostProvider::Gitlab);
+    }
+    let url = url::Url::parse(review_url).ok()?;
+    let [_, _, "pull", number] = url.path_segments()?.collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    (matches!(url.scheme(), "https" | "http") && number.parse::<u32>().is_ok())
+        .then_some(CodeHostProvider::Github)
+}
+
 pub async fn is_cli_available(provider: CodeHostProvider) -> bool {
     match provider {
         CodeHostProvider::Github => crate::git::is_gh_available().await,
@@ -135,5 +171,46 @@ mod tests {
             stack_instruction(CodeHostProvider::Gitlab, "parent")
                 .ends_with("glab mr create --target-branch parent")
         );
+    }
+}
+
+#[cfg(test)]
+mod review_provider_tests {
+    use super::*;
+
+    #[test]
+    fn provider_from_completion_url_handles_github_and_self_hosted_gitlab() {
+        assert_eq!(
+            provider_from_review_url("https://github.com/example/repo/pull/42"),
+            Some(CodeHostProvider::Github),
+        );
+        assert_eq!(
+            provider_from_review_url(
+                "https://gitlab.example:8443/group/subgroup/repo/-/merge_requests/42"
+            ),
+            Some(CodeHostProvider::Gitlab),
+        );
+        assert_eq!(provider_from_review_url("https://example.com/path"), None);
+    }
+
+    #[test]
+    fn review_provider_follows_origin_in_a_mixed_workspace() {
+        use CodeHostProvider::{Github, Gitlab};
+        for (url, fallback, expected) in [
+            ("git@github.com:wardellc/cc-gui.git", Gitlab, Github),
+            ("https://gitlab.com/example/repo.git", Github, Gitlab),
+            (
+                "ssh://git@code.example.com:2222/team/repo.git",
+                Github,
+                Gitlab,
+            ),
+            ("/local/repo", Github, Github),
+            ("https://enterprise.example/repo.git", Gitlab, Gitlab),
+        ] {
+            assert_eq!(
+                review_provider(Some(url), Some("code.example.com:8443"), fallback),
+                expected
+            );
+        }
     }
 }

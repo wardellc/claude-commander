@@ -257,12 +257,10 @@ impl App {
 
         // Read the session's PR number from its backend snapshot (always
         // populated), not the board — the board is only built in board view.
-        let pr_number = match self.session(sref) {
-            Some(session) => session.pr_number,
-            None => return,
+        let Some(session) = self.session(sref) else {
+            return;
         };
-
-        let Some(pr_number) = pr_number else {
+        let Some(pr_number) = session.pr_number else {
             // No PR for this session — skip enriched PR fetch
             return;
         };
@@ -295,9 +293,13 @@ impl App {
             .snapshot
             .server
             .effective_code_host();
-        if should_fetch_enriched_pr(needs_enriched, code_host.cli_available, backend_kind)
-            && !in_flight
-        {
+        let provider = session
+            .pr_url
+            .as_deref()
+            .and_then(claude_commander_core::git::hosting::provider_from_review_url)
+            .unwrap_or(code_host.provider);
+        let cli_available = provider != code_host.provider || code_host.cli_available;
+        if should_fetch_enriched_pr(needs_enriched, cli_available, backend_kind) && !in_flight {
             // Resolve the project's repo path from the cached snapshot rather
             // than the store — the backend seam owns the state.
             let snapshot = &self.view_for(sref.backend).snapshot;
@@ -312,7 +314,6 @@ impl App {
             self.ui_state.enriched_pr_fetch_spawned_at = Some(spawned_at);
 
             let code_host = code_host.host();
-            let provider = code_host.provider;
             tokio::spawn(async move {
                 let info = if let Some(repo_path) = repo_path {
                     claude_commander_core::git::hosting::fetch_enriched_review(
