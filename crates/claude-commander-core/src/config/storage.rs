@@ -17,6 +17,7 @@ use super::Config;
 /// each so the retarget survives the next PR sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrBaseRetarget {
+    pub provider: Option<claude_commander_protocol::hosting::CodeHostProvider>,
     /// PR number of the child whose base branch should change.
     pub pr_number: u32,
     /// Repository the `gh pr edit` runs against.
@@ -386,6 +387,10 @@ impl AppState {
             .filter(|s| s.pr_base_branch.as_deref() == Some(plan.deleted_branch.as_str()))
             .filter_map(|s| {
                 s.pr_number.map(|pr_number| PrBaseRetarget {
+                    provider: s
+                        .pr_url
+                        .as_deref()
+                        .and_then(crate::git::hosting::provider_from_review_url),
                     pr_number,
                     repo_path: plan.repo_path.clone(),
                     new_base_branch: plan.new_base_branch.clone(),
@@ -581,6 +586,10 @@ impl AppState {
         let pr_number = session.pr_number?;
         let repo_path = self.projects.get(&session.project_id)?.repo_path.clone();
         Some(PrBaseRetarget {
+            provider: session
+                .pr_url
+                .as_deref()
+                .and_then(crate::git::hosting::provider_from_review_url),
             pr_number,
             repo_path,
             new_base_branch: plan.new_base_branch.clone(),
@@ -1073,6 +1082,7 @@ mod tests {
         assert_eq!(
             plan,
             vec![PrBaseRetarget {
+                provider: None,
                 pr_number: 42,
                 repo_path: state.get_project(&project_id).unwrap().repo_path.clone(),
                 new_base_branch: "b".to_string(),
@@ -1529,6 +1539,7 @@ mod tests {
         assert_eq!(
             pr,
             Some(PrBaseRetarget {
+                provider: None,
                 pr_number: 42,
                 repo_path: PathBuf::from("/tmp/test"),
                 new_base_branch: "z".to_string(),
@@ -1569,6 +1580,7 @@ mod tests {
         assert_eq!(
             pr,
             Some(PrBaseRetarget {
+                provider: None,
                 pr_number: 11,
                 repo_path: PathBuf::from("/tmp/test"),
                 new_base_branch: "z".to_string(),

@@ -597,8 +597,25 @@ async fn main() -> Result<()> {
                 },
                 None => None,
             };
-            let count = service.refresh_pr_status(id.as_ref()).await?;
-            println!("Refreshed PR/MR metadata for {count} session(s).");
+            let report = service.refresh_pr_status_report(id.as_ref()).await?;
+            if report.failures.is_empty() {
+                println!(
+                    "Refreshed PR/MR metadata for {} session(s).",
+                    report.branch_checks
+                );
+            } else {
+                eprintln!(
+                    "Refreshed {} PR/MR check(s). {} failed:",
+                    report.successful_checks(),
+                    report.failures.len(),
+                );
+                for failure in &report.failures {
+                    eprintln!("  {failure}");
+                }
+                if report.successful_checks() == 0 || id.is_some() {
+                    std::process::exit(1);
+                }
+            }
         }
         Some(command @ (Commands::LinkMr(_) | Commands::UnlinkMr(_))) => {
             setup_logging(cli.debug, false)?;
